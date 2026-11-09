@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import product
 import json
@@ -368,7 +369,7 @@ def test_portable_archive_rejects_inconsistent_rehashed_evidence(
         raw = canonical_json_bytes(evidence.requests)
         (root / "requests.json").write_bytes(raw)
         manifest["files"]["requests.json"] = sha256_bytes(raw)
-        replay = getattr(formal, "replay_policy_benchmark_capture")
+        replay: Callable[..., RequestObservation] = getattr(formal, "replay_policy_benchmark_capture")
 
         def old_capture(path: Path, **facts: Any) -> RequestObservation:
             observation = replay(path, **facts)
