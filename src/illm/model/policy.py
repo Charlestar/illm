@@ -339,6 +339,7 @@ class PolicyDecoder(nn.Module):
         position: int,
         layer: int,
         hook: PolicyOpHook | None,
+        route_hook: PolicyOpHook | None = None,
     ) -> Tensor:
         expected_prefix = position + 1
         expected_shape = (1, self.spec.num_kv_heads, expected_prefix, self.spec.head_dim)
@@ -357,6 +358,7 @@ class PolicyDecoder(nn.Module):
         groups = self.spec.num_attention_heads // self.spec.num_kv_heads
         score_rows: list[Tensor] = []
         value_rows: list[Tensor] = []
+        routed_keys: list[Tensor] | None = [] if route_hook is not None else None
         for head in range(self.spec.num_attention_heads):
             kv_head = head // groups
             query_row = query[:, head, :].contiguous()
@@ -365,6 +367,11 @@ class PolicyDecoder(nn.Module):
             score = (query_row.float() @ key_matrix) * self._fp32_buffer("policy_attention_scale_fp32")
             score_rows.append(score.to(dtype=self._storage_dtype))
             value_rows.append(value_prefix[0, kv_head, :, :].contiguous())
+            if routed_keys is not None:
+                routed_keys.append(key_rows)
+        if routed_keys is not None:
+            for kind, rows in (("key", routed_keys), ("value", value_rows)):
+                self._record(f"layer.{layer}.routed_{kind}", torch.stack(rows).unsqueeze(0), position, layer, route_hook)
         scores = torch.stack(score_rows, dim=1).contiguous()
         scores = self._record(
             f"layer.{layer}.attention_scores",
@@ -414,6 +421,7 @@ class PolicyDecoder(nn.Module):
         previous_key: Tensor | None,
         previous_value: Tensor | None,
         hook: PolicyOpHook | None,
+        route_hook: PolicyOpHook | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
         if (previous_key is None) != (previous_value is None):
             raise ModelError("INVALID_ARGUMENT", "K/V prefix pair is incomplete")
@@ -484,6 +492,7 @@ class PolicyDecoder(nn.Module):
                 position=position,
                 layer=layer,
                 hook=hook,
+                route_hook=route_hook,
             )
             attention = self._record(
                 f"{op}.attention_output",
@@ -562,7 +571,9 @@ class PolicyDecoder(nn.Module):
         return self._sequence_from_rows(logits_rows)
 
     @torch.inference_mode()
-    def forward(self, input_ids: Tensor, *, op_hook: PolicyOpHook | None = None) -> Tensor:
+    def forward(
+        self, input_ids: Tensor, *, op_hook: PolicyOpHook | None = None, route_hook: PolicyOpHook | None = None,
+    ) -> Tensor:
         """Run stateless full-context control B and return every position."""
 
         self.policy.validate_kv_mode("none")
@@ -577,6 +588,7 @@ class PolicyDecoder(nn.Module):
                     previous_key=None,
                     previous_value=None,
                     hook=op_hook,
+                    route_hook=route_hook,
                 )
             return self._final_rows(hidden, position_start=0, hook=op_hook)
 
@@ -587,6 +599,7 @@ class PolicyDecoder(nn.Module):
         lease: KVWriteLease,
         *,
         op_hook: PolicyOpHook | None = None,
+        route_hook: PolicyOpHook | None = None,
     ) -> Tensor:
         """Run candidate C for a prefill or one-token decode append lease."""
 
@@ -614,6 +627,7 @@ class PolicyDecoder(nn.Module):
                     previous_key=previous_key if lease.start else None,
                     previous_value=previous_value if lease.start else None,
                     hook=op_hook,
+                    route_hook=route_hook,
                 )
                 lease.stage_layer(layer, key, value)
             return self._final_rows(hidden, position_start=lease.start, hook=op_hook)
