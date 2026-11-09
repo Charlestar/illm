@@ -1,14 +1,14 @@
-"""Replay native logits per path and verify aligned B/C rows offline."""
+"""Replay native logits and compare aligned candidate and oracle rows offline."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 import math
 
 from illm.canonical import canonical_json_bytes, sha256_json
 from illm.model.spec import SupportedModelSpec
-from illm.numerical_contracts import tensor_tolerances
+from illm.numerical_contracts import TensorTolerance, tensor_tolerances
 from illm.numerical_policy import candidate_policy, legacy_policy
 from illm.policy_inputs import GREEDY_SAMPLING_DIGEST, SAMPLE_SAMPLING_DIGEST
 from illm.policy_tensor_evidence import EvidenceError, EvidenceTensor, compare_evidence, slice_position
@@ -34,6 +34,71 @@ class DecodePathEvidence:
     steps: tuple[DecodeStepEvidence, ...]
     output_token_ids: tuple[int, ...]
     finish_reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class NativeOracleLogitsStep:
+    """Two separately captured full-context logits records on the same input."""
+
+    step_index: int
+    context_token_ids: tuple[int, ...]
+    query_positions: tuple[int, ...]
+    load_ordinary_logits: Callable[[], EvidenceTensor]
+    load_adapter_logits: Callable[[], EvidenceTensor]
+
+
+@dataclass(slots=True)
+class _LogitChecks:
+    comparisons: int = 0
+    failures: int = 0
+    bitwise_mismatches: int = 0
+    first_failure: dict[str, object] | None = None
+
+    def observe(
+        self, expected: EvidenceTensor, actual: EvidenceTensor, *, step: int, position: int | None,
+        tolerance: TensorTolerance, require_bitwise: bool = False,
+    ) -> None:
+        self.comparisons += 1
+        if expected.raw == actual.raw:
+            return
+        self.bitwise_mismatches += 1
+        metrics = compare_evidence(expected, actual, atol=tolerance.atol, rtol=tolerance.rtol)
+        if metrics["status"] != "pass" or require_bitwise:
+            self.failures += 1
+            if self.first_failure is None:
+                self.first_failure = {"step": step, "position": position, "comparison": metrics}
+                if require_bitwise and metrics["status"] == "pass":
+                    self.first_failure["reason"] = "raw_bytes_differ"
+
+
+_ORACLE_EXACT = TensorTolerance(0.0, 0.0, "ordinary-adapter-exact")
+
+
+@dataclass(slots=True)
+class _NativeOracleChecks:
+    ordinary_to_adapter: _LogitChecks = field(default_factory=_LogitChecks)
+    d_to_b: _LogitChecks = field(default_factory=_LogitChecks)
+    d_to_c: _LogitChecks = field(default_factory=_LogitChecks)
+    ordinary_pins: list[str] = field(default_factory=list)
+    adapter_pins: list[str] = field(default_factory=list)
+
+    def read(
+        self, spec: SupportedModelSpec, evidence: NativeOracleLogitsStep, *, index: int, context: tuple[int, ...],
+    ) -> EvidenceTensor:
+        if (type(evidence) is not NativeOracleLogitsStep or type(evidence.step_index) is not int or evidence.step_index != index
+                or type(evidence.context_token_ids) is not tuple or any(type(token) is not int for token in evidence.context_token_ids)
+                or evidence.context_token_ids != context):
+            raise EvidenceError("D-native step index or input history differs from B/C")
+        if (type(evidence.query_positions) is not tuple or any(type(position) is not int for position in evidence.query_positions)
+                or evidence.query_positions != tuple(range(len(context)))):
+            raise EvidenceError("D-native query positions must cover the complete absolute input")
+        ordinary = _load_logits(spec, evidence.load_ordinary_logits, len(context), f"D-native ordinary step {index}")
+        adapter = _load_logits(spec, evidence.load_adapter_logits, len(context), f"D-native adapter step {index}")
+        self.ordinary_pins.append(ordinary.raw_sha256)
+        self.adapter_pins.append(adapter.raw_sha256)
+        self.ordinary_to_adapter.observe(ordinary, adapter, step=index, position=None,
+                                         tolerance=_ORACLE_EXACT, require_bitwise=spec.runtime_dtype == "fp32")
+        return ordinary
 
 
 def _validate_sampling_spec(spec: SupportedModelSpec, sampling: SamplingSpec) -> None:
@@ -74,19 +139,26 @@ def _check_state(claimed: Mapping[str, object], state: SamplingState, label: str
         raise EvidenceError(f"{label} sampling state differs from replay")
 
 
+def _load_logits(
+    spec: SupportedModelSpec, load: Callable[[], EvidenceTensor], query_tokens: int, label: str,
+) -> EvidenceTensor:
+    if not callable(load):
+        raise EvidenceError(f"{label} has no logits loader")
+    tensor = load()
+    if (type(tensor) is not EvidenceTensor or tensor.dtype != spec.runtime_dtype
+            or tensor.shape != (1, query_tokens, spec.vocab_size)):
+        raise EvidenceError(f"{label} full logits shape or storage dtype differs")
+    if any(not math.isfinite(value) for value in tensor.values):
+        raise EvidenceError(f"{label} full logits contain a non-finite value")
+    return tensor
+
+
 def _replay_step(
     spec: SupportedModelSpec, sampling: SamplingSpec, state: SamplingState, step: DecodeStepEvidence, role: str,
 ) -> tuple[EvidenceTensor, SamplingState, int]:
     label = f"{role} step {step.kv.step_index}"
     _check_state(step.state_before, state, f"{label} before")
-    if not callable(step.load_logits):
-        raise EvidenceError(f"{label} has no logits loader")
-    tensor = step.load_logits()
-    if (type(tensor) is not EvidenceTensor or tensor.dtype != spec.runtime_dtype
-            or tensor.shape != (1, step.kv.query_tokens, spec.vocab_size)):
-        raise EvidenceError(f"{label} full logits shape or storage dtype differs")
-    if any(not math.isfinite(value) for value in tensor.values):
-        raise EvidenceError(f"{label} full logits contain a non-finite value")
+    tensor = _load_logits(spec, step.load_logits, step.kv.query_tokens, label)
     row = tensor.values[-spec.vocab_size:]
     try:
         decision = prepare_sample(row, sampling, state)
@@ -144,11 +216,13 @@ def verify_policy_decode_path(
 def verify_policy_decode_sequence(
     spec: SupportedModelSpec, *, case_id: str, input_token_ids: tuple[int, ...], max_new_tokens: int,
     capacity_tokens: int, sampling_spec: SamplingSpec, b_path: DecodePathEvidence, c_path: DecodePathEvidence,
+    d_steps: tuple[NativeOracleLogitsStep, ...] | None = None,
 ) -> dict[str, object]:
-    """Recompute supplied B/C steps using the same logical request ID and native dtype.
+    """Recompute B/C sampling and compare D-native when supplied on the same inputs.
 
-    The caller binds tensor IDs and case metadata to their archive. Each loader
-    is called once so a verifier can discard full-context logits after each step.
+    The caller binds both oracle captures to the declared positions, semantic
+    tensor IDs and runtime provenance. D-native follows the verified candidate
+    input without sampling. Each loader is called once per step.
     """
     _validate_sampling_spec(spec, sampling_spec)
     for path in (b_path, c_path):
@@ -159,13 +233,15 @@ def verify_policy_decode_sequence(
         capacity_tokens=capacity_tokens, b_steps=tuple(step.kv for step in b_path.steps),
         c_steps=tuple(step.kv for step in c_path.steps),
     )
+    if d_steps is not None and (type(d_steps) is not tuple or len(d_steps) != len(b_path.steps)):
+        raise EvidenceError("D-native logits must cover the complete candidate sequence")
     b_state = SamplingState.for_request(case_id, sampling_spec)
     c_state = SamplingState.for_request(case_id, sampling_spec)
     b_pins: list[str] = []
     c_pins: list[str] = []
     output: list[int] = []
-    comparisons = failures = bitwise_mismatches = 0
-    first_failure = None
+    aligned = _LogitChecks()
+    native = _NativeOracleChecks()
     tolerance, _ = tensor_tolerances(spec.runtime_dtype)
     for index, (b_step, c_step) in enumerate(zip(b_path.steps, c_path.steps, strict=True)):
         b, b_state, _ = _replay_step(spec, sampling_spec, b_state, b_step, "B")
@@ -173,25 +249,24 @@ def verify_policy_decode_sequence(
         output.append(token)
         b_pins.append(b.raw_sha256)
         c_pins.append(c.raw_sha256)
+        d = native.read(spec, d_steps[index], index=index, context=b_step.kv.context_token_ids) if d_steps is not None else None
         for position in c_step.kv.query_positions:
             c_position = position - c_step.kv.kv_before
-            expected = slice_position(b, "logits", position)
-            actual = slice_position(c, "logits", c_position)
-            comparisons += 1
-            if expected.raw == actual.raw:
-                continue
-            bitwise_mismatches += 1
-            metrics = compare_evidence(expected, actual, atol=tolerance.atol, rtol=tolerance.rtol)
-            if metrics["status"] != "pass":
-                failures += 1
-                if first_failure is None:
-                    first_failure = {"step": index, "position": position, "comparison": metrics}
-        del b, c
+            b_row = slice_position(b, "logits", position)
+            c_row = slice_position(c, "logits", c_position)
+            aligned.observe(b_row, c_row, step=index, position=position, tolerance=tolerance)
+            if d is not None:
+                d_row = slice_position(d, "logits", position)
+                native.d_to_b.observe(d_row, b_row, step=index, position=position, tolerance=tolerance)
+                native.d_to_c.observe(d_row, c_row, step=index, position=position, tolerance=tolerance)
+        del b, c, d
 
     finish = _check_finish(spec, output, max_new_tokens, b_path, "B")
     _check_finish(spec, output, max_new_tokens, c_path, "C")
 
-    failed = bool(failures) or kv["hard_failure"] is True
+    failed = kv["hard_failure"] is True or any(
+        axis.failures for axis in (aligned, native.ordinary_to_adapter, native.d_to_b, native.d_to_c)
+    )
     result: dict[str, object] = {
         "schema_version": 1, "report_kind": "illm-v02-policy-decode-verification-v1", "protocol_sha256": PROTOCOL_SHA256,
         "scope": "b-c-kv-and-sampling-evidence-only", "status": "fail" if failed else "pass", "hard_failure": failed,
@@ -200,9 +275,18 @@ def verify_policy_decode_sequence(
             role: {"full_logits_sha256": pins, "final_state_digest": state.digest, "rng_draws_consumed": state.rng_draws_consumed}
             for role, pins, state in (("B", b_pins, b_state), ("C", c_pins, c_state))
         },
-        "b_to_c_logits": {"comparisons": comparisons, "failures": failures, "bitwise_mismatches": bitwise_mismatches,
-                          "first_failure": first_failure},
+        "b_to_c_logits": asdict(aligned),
         "kv": kv,
     }
+    if d_steps is not None:
+        result["scope"] = "b-c-kv-sampling-and-d-native-logits-evidence-only"
+        result["native_oracle"] = {
+            "context_scope": "aligned-candidate-history", "expected_logits": "ordinary",
+            "query_position_scope": "declared-full-context-absolute",
+            "adapter_equality": "fp32-archive-bitwise" if spec.runtime_dtype == "fp32" else "native-numeric-exact",
+            "ordinary_to_adapter": asdict(native.ordinary_to_adapter),
+            "d_to_b_logits": asdict(native.d_to_b), "d_to_c_logits": asdict(native.d_to_c),
+            "full_logits_sha256": {"ordinary": native.ordinary_pins, "adapter": native.adapter_pins},
+        }
     result["verification_digest"] = sha256_json(result)
     return result
