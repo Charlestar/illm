@@ -177,20 +177,21 @@ def check_policy_benchmark_timing(timing: object) -> dict[str, Any]:
     }
 
 
-def _read_timing_input(path: Path, digest: str) -> object:
+def read_pinned_benchmark_input(path: Path, digest: str, *, label: str) -> object:
+    """Read one bounded, externally pinned input for offline benchmark checks."""
     _require(_SHA256.fullmatch(digest) is not None, "an exact lowercase input SHA-256 pin is required")
     path = plain_path(_fs(Path(os.path.abspath(path))))
     before = path.lstat()
     _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= _MAX_INPUT_BYTES,
-             "timing input must be a bounded ordinary file")
+             f"{label} must be a bounded ordinary file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
         _require(stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1 and os.path.samestat(before, opened),
-                 "timing input changed before reading")
+                 f"{label} changed before reading")
         raw = stream.read(_MAX_INPUT_BYTES + 1)
-    _require(len(raw) == before.st_size and sha256_bytes(raw) == digest, "timing input bytes differ from the pin")
-    return strict_json(raw, label="benchmark timing input")
+    _require(len(raw) == before.st_size and sha256_bytes(raw) == digest, f"{label} bytes differ from the pin")
+    return strict_json(raw, label=label)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -206,7 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "plan":
             result = build_policy_benchmark_plan(args.stage)
         else:
-            result = check_policy_benchmark_timing(_read_timing_input(args.timing_input, args.timing_sha256))
+            timing = read_pinned_benchmark_input(args.timing_input, args.timing_sha256, label="timing input")
+            result = check_policy_benchmark_timing(timing)
             result["timing_input_sha256"] = args.timing_sha256
     except (OSError, ValueError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)
