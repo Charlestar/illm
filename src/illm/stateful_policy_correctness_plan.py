@@ -25,6 +25,7 @@ from illm.stateful_policy_gate_contract import (
     GPU_PILOT_CAP_NS, INPUT_BYTES_SHA256, POLICY_GPU_PROFILE_ID, POLICY_PROFILE_RUNTIME_IDS, PROTOCOL_SHA256,
     REAL_POLICY_MODEL_AUTHORITIES,
 )
+from illm.stateful_policy_real_golden import load_policy_real_golden, verify_policy_real_sequences
 
 
 TIMING_INPUT_KIND = "illm-v02-policy-correctness-pilot-timing-input-v1"
@@ -238,11 +239,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--timing-sha256", required=True)
     check.add_argument("--source-root", type=Path, required=True)
     check.add_argument("--environment-manifest-digest", required=True)
+    golden = subcommands.add_parser("golden", help="Verify the two released fixed-20 output authorities")
+    golden.add_argument("input_manifest", type=Path)
+    golden.add_argument("v01_release", type=Path)
+    sequence = subcommands.add_parser("check-sequences", help="Compare ordered A/B/C sequence results to one authority")
+    sequence.add_argument("input_manifest", type=Path)
+    sequence.add_argument("v01_release", type=Path)
+    sequence.add_argument("observed", type=Path)
+    sequence.add_argument("--observed-sha256", required=True)
+    sequence.add_argument("--runtime-dtype", required=True, choices=tuple(REAL_POLICY_MODEL_AUTHORITIES))
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
             result = build_policy_correctness_plan(args.input_manifest)
-        else:
+        elif args.command == "check":
             timing = read_pinned_benchmark_input(args.timing_input, args.timing_sha256, label="correctness timing input")
             result = check_correctness_pilot_timing(
                 args.input_manifest, timing, expected_source_identity=reference_source_identity(args.source_root),
@@ -251,11 +261,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             del result["forecast_digest"]
             result["timing_input_sha256"] = args.timing_sha256
             result["forecast_digest"] = sha256_json(result)
+        elif args.command == "golden":
+            result = load_policy_real_golden(args.input_manifest, args.v01_release)
+        else:
+            observed = read_pinned_benchmark_input(args.observed, args.observed_sha256, label="real sequence results")
+            _require(isinstance(observed, list), "real sequence results must be an ordered case array")
+            result = verify_policy_real_sequences(
+                args.input_manifest, args.v01_release, runtime_dtype=args.runtime_dtype,
+                observed=cast(list[Mapping[str, object]], observed),
+            )
     except (OSError, ValueError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)
         return 1
     print(canonical_json_text(result))
-    return 0
+    return 2 if result.get("hard_failure") is True else 0
 
 
 if __name__ == "__main__":
