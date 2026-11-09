@@ -6,7 +6,8 @@ does not authenticate who produced the bytes and does not grant qualification.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import copy
 import hashlib
@@ -23,6 +24,8 @@ from typing import Any, BinaryIO, Final
 
 _KIND: Final = "illm-policy-tensor-pack-v1"
 _SCHEMA_VERSION: Final = 1
+_NATIVE_KIND: Final = "illm-policy-tensor-pack-v2"
+_NATIVE_SCHEMA_VERSION: Final = 2
 _BYTE_ORDER: Final = "little"
 _FINAL_FILES: Final = frozenset({"data.bin", "index.jsonl", "manifest.json", "COMPLETE"})
 _INDEX_FIELDS: Final = frozenset({"id", "dtype", "shape", "offset", "length", "sha256"})
@@ -30,11 +33,20 @@ _MANIFEST_FIELDS: Final = frozenset(
     {"schema_version", "kind", "byte_order", "record_count", "data_bytes", "files", "manifest_digest"}
 )
 _FILE_FIELDS: Final = frozenset({"path", "size_bytes", "sha256"})
-_DTYPE_FORMAT: Final = {"fp32": "f", "fp64": "d"}
-_DTYPE_BYTES: Final = {"fp32": 4, "fp64": 8}
+_DTYPE_FORMAT: Final = {"fp16": "e", "fp32": "f", "fp64": "d"}
+_DTYPE_BYTES: Final = {"bf16": 2, "fp16": 2, "fp32": 4, "fp64": 8}
+_PACK_DTYPES: Final = {1: frozenset({"fp32", "fp64"}), 2: frozenset({"bf16", "fp16", "fp32"})}
 _ID_PATTERN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _SHA256_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 _MAX_BYTE_OFFSET: Final = (1 << 63) - 1
+_MAX_MANIFEST_BYTES = 4096
+_NATIVE_MAX_DATA_BYTES = 8 * 1024**3
+_NATIVE_MAX_INDEX_BYTES = 64 * 1024**2
+_NATIVE_MAX_RECORD_BYTES = 16 * 1024**2
+_NATIVE_MAX_RECORDS = 250_000
+_NATIVE_MAX_LINE_BYTES = 1024
+_NATIVE_MAX_RANK = 8
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 class EvidenceError(ValueError):
@@ -61,8 +73,8 @@ def _sha256_bytes(value: bytes) -> str:
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     try:
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        with _open_regular_file(path) as stream:
+            for chunk in iter(lambda: stream.read(_READ_CHUNK_BYTES), b""):
                 digest.update(chunk)
     except OSError as exc:
         raise EvidenceError(f"cannot hash evidence file {path.name!r}") from exc
@@ -92,7 +104,9 @@ def _decode_json_object(raw: bytes, *, label: str, newline: bool) -> dict[str, A
             object_pairs_hook=_json_pairs,
             parse_constant=_nonfinite_json,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except EvidenceError:
+        raise
+    except (ValueError, RecursionError) as exc:
         raise EvidenceError(f"{label} is not valid UTF-8 JSON") from exc
     if type(value) is not dict:
         raise EvidenceError(f"{label} must be a JSON object")
@@ -137,6 +151,34 @@ def _check_existing_chain(path: Path, *, include_self: bool) -> None:
             raise EvidenceError("tensor pack path cannot contain links or reparse points")
 
 
+@contextmanager
+def _open_regular_file(path: Path) -> Iterator[BinaryIO]:
+    _check_existing_chain(path, include_self=True)
+    _require_single_link_regular_file(path)
+    before = path.lstat()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(before, opened)
+                or getattr(opened, "st_file_attributes", 0) & 0x400):
+            raise EvidenceError("tensor pack file changed before reading")
+        yield stream
+        after = os.fstat(stream.fileno())
+        if (after.st_size != opened.st_size or after.st_nlink != 1 or after.st_mtime_ns != opened.st_mtime_ns):
+            raise EvidenceError("tensor pack file changed during reading")
+
+
+def _read_small_file(path: Path, limit: int) -> bytes:
+    with _open_regular_file(path) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise EvidenceError(f"{path.name} exceeds the tensor pack byte limit")
+        raw = stream.read(limit + 1)
+    if len(raw) != size:
+        raise EvidenceError(f"{path.name} size differs while reading")
+    return raw
+
+
 def _new_pack_root(path: Path) -> Path:
     root = _lexical_absolute(path)
     _check_existing_chain(root, include_self=True)
@@ -174,8 +216,15 @@ def _validate_id(value: object) -> str:
 
 def _validate_dtype(value: object) -> str:
     if type(value) is not str or value not in _DTYPE_BYTES:
-        raise EvidenceError("tensor dtype must be fp32 or fp64")
+        raise EvidenceError("tensor dtype must be bf16, fp16, fp32 or fp64")
     return value
+
+
+def _validate_pack_dtype(value: object, schema_version: int) -> str:
+    dtype = _validate_dtype(value)
+    if dtype not in _PACK_DTYPES[schema_version]:
+        raise EvidenceError("tensor dtype is unsupported by this pack schema")
+    return dtype
 
 
 def _validate_shape(value: object) -> tuple[int, ...]:
@@ -219,11 +268,16 @@ def _strict_sha256(value: object, *, label: str) -> str:
     return value
 
 
-def _decode_values(dtype: str, raw: bytes) -> tuple[float, ...]:
+def _iter_values(dtype: str, raw: bytes) -> Iterator[float]:
     item_size = _DTYPE_BYTES[dtype]
     if len(raw) % item_size:
         raise EvidenceError("tensor raw bytes are not aligned to dtype")
-    return tuple(item[0] for item in struct.iter_unpack("<" + _DTYPE_FORMAT[dtype], raw))
+    if dtype == "bf16":
+        for (word,) in struct.iter_unpack("<H", raw):
+            yield float(struct.unpack("<f", struct.pack("<I", word << 16))[0])
+        return
+    for (value,) in struct.iter_unpack("<" + _DTYPE_FORMAT[dtype], raw):
+        yield float(value)
 
 
 def _same_float(left: float, right: float) -> bool:
@@ -255,9 +309,8 @@ class EvidenceTensor:
             raise EvidenceError("EvidenceTensor raw SHA-256 mismatch")
         if type(self.values) is not tuple or any(type(value) is not float for value in self.values):
             raise EvidenceError("EvidenceTensor values must be a tuple of floats")
-        decoded = _decode_values(dtype, self.raw)
-        if len(decoded) != len(self.values) or any(
-            not _same_float(expected, actual) for expected, actual in zip(decoded, self.values, strict=True)
+        if len(self.values) != _element_count(shape) or any(
+            not _same_float(expected, actual) for expected, actual in zip(_iter_values(dtype, self.raw), self.values, strict=True)
         ):
             raise EvidenceError("EvidenceTensor values do not decode from raw bytes")
 
@@ -266,7 +319,7 @@ def _tensor_from_raw(dtype: str, shape: tuple[int, ...], raw: bytes) -> Evidence
     return EvidenceTensor(
         dtype=dtype,
         shape=shape,
-        values=_decode_values(dtype, raw),
+        values=tuple(_iter_values(dtype, raw)),
         raw_sha256=_sha256_bytes(raw),
         raw=raw,
     )
@@ -297,16 +350,25 @@ class _Record:
 class TensorPackWriter:
     """Exclusive streaming writer for a development tensor evidence pack."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, schema_version: int = _SCHEMA_VERSION) -> None:
+        if type(schema_version) is not int or schema_version not in _PACK_DTYPES:
+            raise EvidenceError("unsupported tensor pack schema version")
+        self._schema_version = schema_version
+        self._native = schema_version == _NATIVE_SCHEMA_VERSION
         self._root = _new_pack_root(root)
+        self._owns_root = False
         self._data: BinaryIO | None = None
         self._index: BinaryIO | None = None
         self._records: list[_Record] = []
         self._ids: set[str] = set()
         self._offset = 0
+        self._index_bytes = 0
+        self._data_digest = hashlib.sha256()
+        self._index_digest = hashlib.sha256()
         self._state = "initializing"
         try:
             self._root.mkdir()
+            self._owns_root = True
             _exclusive_write(self._root / "INCOMPLETE", b"tensor_pack_in_progress\n")
             self._data = (self._root / "data.bin").open("xb")
             self._index = (self._root / "index.jsonl").open("xb")
@@ -320,7 +382,7 @@ class TensorPackWriter:
             raise EvidenceError("cannot initialize tensor pack") from exc
 
     def _retain_incomplete(self) -> None:
-        if not self._root.is_dir() or _is_linklike(self._root):
+        if not self._owns_root or not self._root.is_dir() or _is_linklike(self._root):
             return
         marker = self._root / "INCOMPLETE"
         if not os.path.lexists(marker):
@@ -367,7 +429,7 @@ class TensorPackWriter:
         data_stream, index_stream = self._require_active()
         try:
             checked_id = _validate_id(tensor_id)
-            checked_dtype = _validate_dtype(dtype)
+            checked_dtype = _validate_pack_dtype(dtype, self._schema_version)
             checked_shape = _validate_shape(shape)
             if checked_id in self._ids:
                 raise EvidenceError("tensor ids must be unique")
@@ -378,6 +440,11 @@ class TensorPackWriter:
                 raise EvidenceError("tensor raw length disagrees with shape and dtype")
             if self._offset > _MAX_BYTE_OFFSET - len(raw):
                 raise EvidenceError("tensor pack byte offset exceeds the supported range")
+            if self._native and (
+                len(checked_shape) > _NATIVE_MAX_RANK or len(raw) > _NATIVE_MAX_RECORD_BYTES
+                or self._offset + len(raw) > _NATIVE_MAX_DATA_BYTES or len(self._records) >= _NATIVE_MAX_RECORDS
+            ):
+                raise EvidenceError("native tensor pack exceeds its record, rank or data limit")
             record = _Record(
                 tensor_id=checked_id,
                 dtype=checked_dtype,
@@ -396,11 +463,17 @@ class TensorPackWriter:
                     "sha256": record.sha256,
                 }
             ) + b"\n"
+            if self._native and (len(encoded) > _NATIVE_MAX_LINE_BYTES or self._index_bytes + len(encoded) > _NATIVE_MAX_INDEX_BYTES):
+                raise EvidenceError("native tensor pack exceeds its index byte limit")
             data_stream.write(raw)
             index_stream.write(encoded)
+            if self._native:
+                self._data_digest.update(raw)
+                self._index_digest.update(encoded)
             self._records.append(record)
             self._ids.add(checked_id)
             self._offset += len(raw)
+            self._index_bytes += len(encoded)
             return {
                 "id": record.tensor_id,
                 "dtype": record.dtype,
@@ -435,9 +508,14 @@ class TensorPackWriter:
                 }
                 for name in ("data.bin", "index.jsonl")
             ]
+            if self._native and (
+                files[0]["size_bytes"] != self._offset or files[0]["sha256"] != self._data_digest.hexdigest()
+                or files[1]["size_bytes"] != self._index_bytes or files[1]["sha256"] != self._index_digest.hexdigest()
+            ):
+                raise EvidenceError("native tensor pack files changed before finalization")
             projection: dict[str, object] = {
-                "schema_version": _SCHEMA_VERSION,
-                "kind": _KIND,
+                "schema_version": self._schema_version,
+                "kind": _NATIVE_KIND if self._native else _KIND,
                 "byte_order": _BYTE_ORDER,
                 "record_count": len(self._records),
                 "data_bytes": self._offset,
@@ -472,6 +550,7 @@ class TensorPack:
 
     def __init__(self, root: Path, manifest: Mapping[str, object], records: tuple[_Record, ...]) -> None:
         self._root = root
+        self._native = manifest.get("schema_version") == _NATIVE_SCHEMA_VERSION
         self._manifest = MappingProxyType(copy.deepcopy(dict(manifest)))
         self._record_data = records
         self._by_id = {record.tensor_id: record for record in records}
@@ -485,39 +564,54 @@ class TensorPack:
 
     @classmethod
     def open(cls, root: Path) -> TensorPack:
-        checked = _existing_pack_root(root)
-        try:
-            entries = list(checked.iterdir())
-        except OSError as exc:
-            raise EvidenceError("cannot enumerate tensor pack") from exc
-        names = {entry.name for entry in entries}
-        if names != _FINAL_FILES or len(entries) != len(_FINAL_FILES):
-            raise EvidenceError("finalized tensor pack has an unexpected inventory")
-        for entry in entries:
-            _require_single_link_regular_file(entry)
+        """Open the original FP32/FP64 pack used by CPU evidence."""
+        return cls._open(root, schema_version=_SCHEMA_VERSION, expected_manifest_sha256=None)
 
+    @classmethod
+    def open_native(cls, root: Path, *, expected_manifest_sha256: str) -> TensorPack:
+        """Open a bounded v2 native pack bound to externally pinned manifest bytes."""
+        pin = _strict_sha256(expected_manifest_sha256, label="expected manifest SHA-256")
+        return cls._open(root, schema_version=_NATIVE_SCHEMA_VERSION, expected_manifest_sha256=pin)
+
+    @classmethod
+    def _open(cls, root: Path, *, schema_version: int, expected_manifest_sha256: str | None) -> TensorPack:
+        checked = _existing_pack_root(root)
+        native = schema_version == _NATIVE_SCHEMA_VERSION
         try:
-            manifest_raw = (checked / "manifest.json").read_bytes()
+            remaining = set(_FINAL_FILES)
+            with os.scandir(checked) as entries:
+                for entry in entries:
+                    if entry.name not in remaining:
+                        raise EvidenceError("finalized tensor pack has an unexpected inventory")
+                    _require_single_link_regular_file(checked / entry.name)
+                    remaining.remove(entry.name)
+            if remaining:
+                raise EvidenceError("finalized tensor pack has an unexpected inventory")
+            manifest_raw = _read_small_file(checked / "manifest.json", _MAX_MANIFEST_BYTES)
         except OSError as exc:
-            raise EvidenceError("cannot read tensor pack manifest") from exc
+            raise EvidenceError("cannot enumerate or read tensor pack manifest") from exc
+        if expected_manifest_sha256 is not None and _sha256_bytes(manifest_raw) != expected_manifest_sha256:
+            raise EvidenceError("tensor pack manifest bytes differ from the SHA-256 pin")
         manifest = _decode_json_object(manifest_raw, label="manifest", newline=True)
         if set(manifest) != _MANIFEST_FIELDS:
             raise EvidenceError("manifest fields differ from the closed schema")
         if (
             type(manifest.get("schema_version")) is not int
-            or manifest.get("schema_version") != _SCHEMA_VERSION
-            or manifest.get("kind") != _KIND
+            or manifest.get("schema_version") != schema_version
+            or manifest.get("kind") != (_NATIVE_KIND if native else _KIND)
             or manifest.get("byte_order") != _BYTE_ORDER
         ):
             raise EvidenceError("manifest identity is unsupported")
         record_count = _strict_int(manifest.get("record_count"), label="record_count", minimum=1)
         data_bytes = _strict_int(manifest.get("data_bytes"), label="data_bytes", minimum=1)
+        if native and (record_count > _NATIVE_MAX_RECORDS or data_bytes > _NATIVE_MAX_DATA_BYTES):
+            raise EvidenceError("native tensor pack exceeds its record count or data byte limit")
         digest = _strict_sha256(manifest.get("manifest_digest"), label="manifest_digest")
         projection = {key: value for key, value in manifest.items() if key != "manifest_digest"}
         if digest != _sha256_bytes(_canonical_bytes(projection)):
             raise EvidenceError("manifest digest mismatch")
         try:
-            complete = (checked / "COMPLETE").read_bytes()
+            complete = _read_small_file(checked / "COMPLETE", 65)
         except OSError as exc:
             raise EvidenceError("cannot read tensor pack completion marker") from exc
         if complete != (digest + "\n").encode("ascii"):
@@ -526,68 +620,89 @@ class TensorPack:
         files_value = manifest.get("files")
         if type(files_value) is not list or len(files_value) != 2:
             raise EvidenceError("manifest files must be the exact data/index inventory")
+        files: dict[str, tuple[int, str]] = {}
         for expected_name, value in zip(("data.bin", "index.jsonl"), files_value, strict=True):
             if type(value) is not dict or set(value) != _FILE_FIELDS or value.get("path") != expected_name:
                 raise EvidenceError("manifest file record differs from the closed schema")
             size = _strict_int(value.get("size_bytes"), label="file size")
             sha256 = _strict_sha256(value.get("sha256"), label="file sha256")
-            path = checked / expected_name
-            try:
-                actual_size = path.stat().st_size
-            except OSError as exc:
-                raise EvidenceError("cannot inspect tensor pack file") from exc
-            if actual_size != size or _sha256_file(path) != sha256:
-                raise EvidenceError("manifest file hash or size mismatch")
-        if files_value[0]["size_bytes"] != data_bytes:
+            files[expected_name] = size, sha256
+        if files["data.bin"][0] != data_bytes:
             raise EvidenceError("manifest data byte count disagrees with data.bin")
+        if native and files["index.jsonl"][0] > _NATIVE_MAX_INDEX_BYTES:
+            raise EvidenceError("native tensor pack exceeds its index byte limit")
+        records = cls._read_records(checked, schema_version, record_count, files)
+        return cls(checked, manifest, records)
 
-        try:
-            index_raw = (checked / "index.jsonl").read_bytes()
-        except OSError as exc:
-            raise EvidenceError("cannot read tensor pack index") from exc
-        if not index_raw or not index_raw.endswith(b"\n"):
-            raise EvidenceError("tensor pack index must be non-empty canonical JSONL")
-        lines = index_raw.splitlines(keepends=True)
-        if len(lines) != record_count:
-            raise EvidenceError("index record count disagrees with manifest")
+    @staticmethod
+    def _read_records(
+        root: Path, schema_version: int, record_count: int, files: Mapping[str, tuple[int, str]],
+    ) -> tuple[_Record, ...]:
+        native = schema_version == _NATIVE_SCHEMA_VERSION
+        data_bytes, data_sha256 = files["data.bin"]
+        index_bytes, index_sha256 = files["index.jsonl"]
+        line_limit = _NATIVE_MAX_LINE_BYTES + 1 if native else -1
         records: list[_Record] = []
         ids: set[str] = set()
         next_offset = 0
+        index_read = 0
+        data_digest = hashlib.sha256()
+        index_digest = hashlib.sha256()
         try:
-            data_stream = (checked / "data.bin").open("rb")
+            with _open_regular_file(root / "data.bin") as data_stream, _open_regular_file(root / "index.jsonl") as index_stream:
+                if os.fstat(data_stream.fileno()).st_size != data_bytes or os.fstat(index_stream.fileno()).st_size != index_bytes:
+                    raise EvidenceError("manifest file hash or size mismatch")
+                while line := index_stream.readline(line_limit):
+                    index_read += len(line)
+                    if index_read > index_bytes:
+                        raise EvidenceError("tensor pack index exceeds its declared byte extent")
+                    if len(records) >= record_count:
+                        raise EvidenceError("index record count disagrees with manifest")
+                    if native and len(line) > _NATIVE_MAX_LINE_BYTES:
+                        raise EvidenceError("native tensor pack index line exceeds its byte limit")
+                    index_digest.update(line)
+                    value = _decode_json_object(line, label=f"index line {len(records) + 1}", newline=True)
+                    if set(value) != _INDEX_FIELDS:
+                        raise EvidenceError("index record fields differ from the closed schema")
+                    tensor_id = _validate_id(value.get("id"))
+                    dtype = _validate_pack_dtype(value.get("dtype"), schema_version)
+                    shape = _validate_shape(value.get("shape"))
+                    offset = _strict_int(value.get("offset"), label="record offset")
+                    length = _strict_int(value.get("length"), label="record length", minimum=1)
+                    sha256 = _strict_sha256(value.get("sha256"), label="record sha256")
+                    if tensor_id in ids:
+                        raise EvidenceError("tensor ids must be unique")
+                    if offset != next_offset:
+                        raise EvidenceError("tensor offsets must be contiguous without gaps or overlap")
+                    if length != _expected_length(dtype, shape):
+                        raise EvidenceError("record length disagrees with shape and dtype")
+                    if native and (len(shape) > _NATIVE_MAX_RANK or length > _NATIVE_MAX_RECORD_BYTES):
+                        raise EvidenceError("native tensor record exceeds its rank or byte limit")
+                    if offset > data_bytes - length:
+                        raise EvidenceError("tensor record exceeds data.bin")
+                    record_digest = hashlib.sha256()
+                    remaining = length
+                    while remaining:
+                        chunk = data_stream.read(min(remaining, _READ_CHUNK_BYTES))
+                        if not chunk:
+                            raise EvidenceError("tensor payload was truncated")
+                        record_digest.update(chunk)
+                        data_digest.update(chunk)
+                        remaining -= len(chunk)
+                    if record_digest.hexdigest() != sha256:
+                        raise EvidenceError("tensor payload hash mismatch")
+                    records.append(_Record(tensor_id, dtype, shape, offset, length, sha256))
+                    ids.add(tensor_id)
+                    next_offset += length
+                if len(records) != record_count:
+                    raise EvidenceError("index record count disagrees with manifest")
+                if next_offset != data_bytes or data_stream.read(1):
+                    raise EvidenceError("data.bin contains unused trailing bytes")
         except OSError as exc:
-            raise EvidenceError("cannot read tensor pack data") from exc
-        try:
-            for line_number, line in enumerate(lines, start=1):
-                value = _decode_json_object(line, label=f"index line {line_number}", newline=True)
-                if set(value) != _INDEX_FIELDS:
-                    raise EvidenceError("index record fields differ from the closed schema")
-                tensor_id = _validate_id(value.get("id"))
-                dtype = _validate_dtype(value.get("dtype"))
-                shape = _validate_shape(value.get("shape"))
-                offset = _strict_int(value.get("offset"), label="record offset")
-                length = _strict_int(value.get("length"), label="record length", minimum=1)
-                sha256 = _strict_sha256(value.get("sha256"), label="record sha256")
-                if tensor_id in ids:
-                    raise EvidenceError("tensor ids must be unique")
-                if offset != next_offset:
-                    raise EvidenceError("tensor offsets must be contiguous without gaps or overlap")
-                if length != _expected_length(dtype, shape):
-                    raise EvidenceError("record length disagrees with shape and dtype")
-                if offset > data_bytes - length:
-                    raise EvidenceError("tensor record exceeds data.bin")
-                data_stream.seek(offset)
-                raw = data_stream.read(length)
-                if len(raw) != length or _sha256_bytes(raw) != sha256:
-                    raise EvidenceError("tensor payload hash mismatch")
-                records.append(_Record(tensor_id, dtype, shape, offset, length, sha256))
-                ids.add(tensor_id)
-                next_offset += length
-        finally:
-            data_stream.close()
-        if next_offset != data_bytes:
-            raise EvidenceError("data.bin contains unused trailing bytes")
-        return cls(checked, manifest, tuple(records))
+            raise EvidenceError("cannot read tensor pack data or index") from exc
+        if index_read != index_bytes or data_digest.hexdigest() != data_sha256 or index_digest.hexdigest() != index_sha256:
+            raise EvidenceError("manifest file hash or size mismatch")
+        return tuple(records)
 
     def tensor(self, tensor_id: str) -> EvidenceTensor:
         checked_id = _validate_id(tensor_id)
@@ -595,8 +710,9 @@ class TensorPack:
             record = self._by_id[checked_id]
         except KeyError as exc:
             raise EvidenceError("tensor id is absent from pack") from exc
+        path = self._root / "data.bin"
         try:
-            with (self._root / "data.bin").open("rb") as stream:
+            with (_open_regular_file(path) if self._native else path.open("rb")) as stream:
                 stream.seek(record.offset)
                 raw = stream.read(record.length)
         except OSError as exc:
@@ -709,62 +825,50 @@ def compare_evidence(
         report["reason"] = "dtype_mismatch"
         return report
 
-    nonfinite_indexes: list[int] = []
-    mismatch_indexes: list[int] = []
+    nonfinite_count = 0
+    mismatch_count = 0
     max_absolute = 0.0
     max_relative = 0.0
-    overflow_index: int | None = None
+    overflow = False
+    first_failure: tuple[int, str] | None = None
     for index, (expected_value, actual_value) in enumerate(
         zip(expected.values, actual.values, strict=True)
     ):
+        reason = None
         if not math.isfinite(expected_value) or not math.isfinite(actual_value):
-            nonfinite_indexes.append(index)
-            continue
-        absolute = abs(actual_value - expected_value)
-        denominator = max(abs(expected_value), 1e-30)
-        relative = absolute / denominator
-        threshold = checked_atol + checked_rtol * abs(expected_value)
-        if not math.isfinite(absolute) or not math.isfinite(relative) or not math.isfinite(threshold):
-            if overflow_index is None:
-                overflow_index = index
-            continue
-        max_absolute = max(max_absolute, absolute)
-        max_relative = max(max_relative, relative)
-        if absolute > threshold:
-            mismatch_indexes.append(index)
+            nonfinite_count += 1
+            reason = "non_finite"
+        else:
+            absolute = abs(actual_value - expected_value)
+            relative = absolute / max(abs(expected_value), 1e-30)
+            threshold = checked_atol + checked_rtol * abs(expected_value)
+            if not math.isfinite(absolute) or not math.isfinite(relative) or not math.isfinite(threshold):
+                overflow = True
+                reason = "statistics_overflow"
+            else:
+                max_absolute = max(max_absolute, absolute)
+                max_relative = max(max_relative, relative)
+                if absolute > threshold:
+                    mismatch_count += 1
+                    reason = "outside_tolerance"
+        if reason is not None and first_failure is None:
+            first_failure = index, reason
 
-    report["nonfinite_count"] = len(nonfinite_indexes)
-    if overflow_index is None:
+    report["nonfinite_count"] = nonfinite_count
+    if not overflow:
         report["max_absolute_error"] = max_absolute
         report["max_relative_error"] = max_relative
-        report["mismatch_count"] = len(nonfinite_indexes) + len(mismatch_indexes)
-    failures = sorted(
-        (*nonfinite_indexes, *mismatch_indexes, *((overflow_index,) if overflow_index is not None else ()))
-    )
-    if failures:
-        first = failures[0]
-    else:
+        report["mismatch_count"] = nonfinite_count + mismatch_count
+    if first_failure is None:
         report["status"] = "pass"
         report["reason"] = "within_tolerance"
         return report
-    if first in nonfinite_indexes:
-        report["reason"] = "non_finite"
-        report["first_flat_index"] = first
-        left = expected.values[first]
-        right = actual.values[first]
-        report["expected_value"] = left if math.isfinite(left) else None
-        report["actual_value"] = right if math.isfinite(right) else None
-        return report
-    if overflow_index is not None and first == overflow_index:
-        report["reason"] = "statistics_overflow"
-        report["first_flat_index"] = first
-        report["expected_value"] = expected.values[first]
-        report["actual_value"] = actual.values[first]
-        return report
-    report["reason"] = "outside_tolerance"
+    first, reason = first_failure
+    report["reason"] = reason
     report["first_flat_index"] = first
-    report["expected_value"] = expected.values[first]
-    report["actual_value"] = actual.values[first]
+    left, right = expected.values[first], actual.values[first]
+    report["expected_value"] = left if math.isfinite(left) else None
+    report["actual_value"] = right if math.isfinite(right) else None
     return report
 
 
