@@ -80,7 +80,7 @@ def _token(spec: SupportedModelSpec, value: int) -> bool:
     return type(value) is int and 0 <= value < spec.vocab_size
 
 
-def _validate_step(
+def validate_policy_step_geometry(
     spec: SupportedModelSpec, step: KVStepEvidence, *, index: int, context: tuple[int, ...], policy_digest: str, cached: bool,
 ) -> None:
     if type(step) is not KVStepEvidence:
@@ -90,7 +90,7 @@ def _validate_step(
             or step.context_token_ids != context or not _token(spec, step.output_token_id)):
         raise EvidenceError("KV step index, context history or output token differs")
     if step.policy_digest != policy_digest:
-        raise EvidenceError("KV step policy differs from the candidate policy")
+        raise EvidenceError("KV step policy differs from the execution path")
     expected_before = len(context) - 1 if cached and index > 0 else 0
     expected_after = len(context) if cached else 0
     expected_query = 1 if cached and index > 0 else len(context)
@@ -140,11 +140,9 @@ def _trace_digest(steps: tuple[KVStepEvidence, ...]) -> str:
     } for step in steps])
 
 
-def verify_policy_kv_sequence(
+def validate_policy_request_geometry(
     spec: SupportedModelSpec, *, case_id: str, input_token_ids: tuple[int, ...], max_new_tokens: int, capacity_tokens: int,
-    b_steps: tuple[KVStepEvidence, ...], c_steps: tuple[KVStepEvidence, ...],
-) -> dict[str, object]:
-    """Join B/C step geometry and verify the contiguous captured KV steps."""
+) -> None:
     if not isinstance(case_id, str) or _CASE_ID.fullmatch(case_id) is None:
         raise EvidenceError("invalid KV evidence case ID")
     if (type(input_token_ids) is not tuple or not input_token_ids or not all(_token(spec, token) for token in input_token_ids)
@@ -152,6 +150,15 @@ def verify_policy_kv_sequence(
             or type(capacity_tokens) is not int or not 1 <= capacity_tokens <= spec.max_position_embeddings
             or len(input_token_ids) + max_new_tokens > capacity_tokens):
         raise EvidenceError("KV request tokens, maximum or capacity differ from the model contract")
+
+
+def verify_policy_kv_sequence(
+    spec: SupportedModelSpec, *, case_id: str, input_token_ids: tuple[int, ...], max_new_tokens: int, capacity_tokens: int,
+    b_steps: tuple[KVStepEvidence, ...], c_steps: tuple[KVStepEvidence, ...],
+) -> dict[str, object]:
+    """Join B/C step geometry and verify the contiguous captured KV steps."""
+    validate_policy_request_geometry(spec, case_id=case_id, input_token_ids=input_token_ids,
+                                     max_new_tokens=max_new_tokens, capacity_tokens=capacity_tokens)
     if (type(b_steps) is not tuple or type(c_steps) is not tuple or len(b_steps) != len(c_steps)
             or not 1 <= len(b_steps) <= max_new_tokens):
         raise EvidenceError("B/C step inventories differ or exceed the request limit")
@@ -166,8 +173,8 @@ def verify_policy_kv_sequence(
     output: list[int] = []
     for index, (b, c) in enumerate(zip(b_steps, c_steps, strict=True)):
         context = input_token_ids + tuple(output)
-        _validate_step(spec, b, index=index, context=context, policy_digest=policy_digest, cached=False)
-        _validate_step(spec, c, index=index, context=context, policy_digest=policy_digest, cached=True)
+        validate_policy_step_geometry(spec, b, index=index, context=context, policy_digest=policy_digest, cached=False)
+        validate_policy_step_geometry(spec, c, index=index, context=context, policy_digest=policy_digest, cached=True)
         if b.output_token_id != c.output_token_id:
             raise EvidenceError(f"B/C committed outputs diverge at step {index}")
         output.append(c.output_token_id)

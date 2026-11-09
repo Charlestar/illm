@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, cast
 
 from illm.canonical import sha256_bytes, sha256_json
+from illm.model.spec import SupportedModelSpec
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError, strict_json
 from illm.policy_inputs import APPROVED_INPUT_BYTES_SHA256, parse_policy_inputs_json
+from illm.sampling import SamplingSpec
+from illm.stateful_policy_decode_evidence import DecodePathEvidence, verify_policy_decode_path
 from illm.stateful_policy_gate_contract import PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES
 from illm.stateful_policy_release_documents import _read_bounded
 
@@ -24,6 +28,15 @@ _ROLES = ("A", "B", "C")
 _CASE_FIELDS = ("case_id", "input_digest", "sampling_spec_digest")
 _VOCAB_SIZE = 151936
 _EOS = 151643
+_REAL_CAPACITY_TOKENS = 512
+
+
+@dataclass(frozen=True, slots=True)
+class RealDecodeCaseEvidence:
+    """Role-specific free-running tapes for one approved real case."""
+
+    case_id: str
+    paths: Mapping[str, DecodePathEvidence]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -104,6 +117,12 @@ def verify_policy_real_sequences(
     """Compare supplied A/B/C sequence results. Raw replay and provenance are separate gates."""
     _require(isinstance(runtime_dtype, str) and runtime_dtype in _GOLDEN_REPORTS, "runtime dtype must be BF16 or FP16")
     golden = load_policy_real_golden(input_path, v01_release_root)
+    return _compare_real_sequences(golden, runtime_dtype, observed)
+
+
+def _compare_real_sequences(
+    golden: Mapping[str, Any], runtime_dtype: str, observed: Sequence[Mapping[str, object]],
+) -> dict[str, Any]:
     expected_cases = golden["cases_by_dtype"][runtime_dtype]["cases"]
     _require(len(observed) == len(expected_cases), "observed evidence must cover all 20 cases")
     first_failure = None
@@ -144,6 +163,53 @@ def verify_policy_real_sequences(
         "status": "fail" if failures else "pass", "hard_failure": bool(failures),
         "comparisons": comparisons, "failures": failures, "first_failure": first_failure,
         "observed_digest": sha256_json(observed_cases), "gpu_authorized": False,
+    }
+    result["verification_digest"] = sha256_json(result)
+    return result
+
+
+def verify_policy_real_decode_suite(
+    input_path: Path, v01_release_root: Path, *, spec: SupportedModelSpec, weight_manifest_digest: str,
+    cases: Iterable[RealDecodeCaseEvidence],
+) -> dict[str, Any]:
+    """Replay each role on its own history before comparing to the released golden.
+
+    The caller binds each loader to a checked archive tensor and worker. The
+    replay checks the sequence axis; aligned KV, native oracle and runtime
+    evidence are separate requirements.
+    """
+    dtype = spec.runtime_dtype
+    _require(REAL_POLICY_MODEL_AUTHORITIES.get(dtype) == (spec.spec_id, weight_manifest_digest),
+             "model spec or weight load manifest differs from the approved dtype")
+    golden = load_policy_real_golden(input_path, v01_release_root)
+    sampling = SamplingSpec(actual_seed=7)
+    observed: list[Mapping[str, object]] = []
+    pins = []
+    for actual, expected in zip_longest(cases, golden["cases_by_dtype"][dtype]["cases"]):
+        if type(actual) is not RealDecodeCaseEvidence or expected is None or actual.case_id != expected["case_id"]:
+            raise NumericalEvidenceError("real fixed-20 raw decode evidence must cover every approved case in order")
+        _require(isinstance(actual.paths, Mapping) and set(actual.paths) == set(_ROLES),
+                 "raw decode case must contain A/B/C paths")
+        _require(sampling.digest == expected["sampling_spec_digest"], "raw decode sampling spec differs from approval")
+        paths = {}
+        path_pins = {}
+        for role in _ROLES:
+            replayed = verify_policy_decode_path(
+                spec, case_id=actual.case_id, input_token_ids=tuple(expected["input_token_ids"]),
+                max_new_tokens=expected["max_new_tokens"], capacity_tokens=_REAL_CAPACITY_TOKENS,
+                sampling_spec=sampling, path_id=role, path=actual.paths[role],
+            )
+            paths[role] = {field: replayed[field] for field in ("output_token_ids", "finish_reason")}
+            path_pins[role] = replayed["verification_digest"]
+        observed.append({**{key: expected[key] for key in _CASE_FIELDS}, "paths": paths})
+        pins.append({"case_id": actual.case_id, "paths": path_pins})
+
+    sequence = _compare_real_sequences(golden, dtype, observed)
+    result = {
+        "schema_version": 1, "scope": "real-fixed20-raw-sequence-evidence-only", "protocol_sha256": PROTOCOL_SHA256,
+        "runtime_dtype": dtype, "model_spec_id": spec.spec_id, "weight_manifest_digest": weight_manifest_digest,
+        "sequence_comparison": sequence, "status": sequence["status"], "hard_failure": sequence["hard_failure"],
+        "path_verification_digests": pins, "gpu_authorized": False,
     }
     result["verification_digest"] = sha256_json(result)
     return result

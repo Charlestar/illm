@@ -1,4 +1,4 @@
-"""Replay B/C sampling from captured native logits and verify aligned rows offline."""
+"""Replay native logits per path and verify aligned B/C rows offline."""
 
 from __future__ import annotations
 
@@ -9,11 +9,14 @@ import math
 from illm.canonical import canonical_json_bytes, sha256_json
 from illm.model.spec import SupportedModelSpec
 from illm.numerical_contracts import tensor_tolerances
+from illm.numerical_policy import candidate_policy, legacy_policy
 from illm.policy_inputs import GREEDY_SAMPLING_DIGEST, SAMPLE_SAMPLING_DIGEST
 from illm.policy_tensor_evidence import EvidenceError, EvidenceTensor, compare_evidence, slice_position
 from illm.sampling import SamplingError, SamplingSpec, SamplingState, commit_sample, prepare_sample
 from illm.stateful_policy_gate_contract import PROTOCOL_SHA256
-from illm.stateful_policy_kv_evidence import KVStepEvidence, verify_policy_kv_sequence
+from illm.stateful_policy_kv_evidence import (
+    KVStepEvidence, validate_policy_request_geometry, validate_policy_step_geometry, verify_policy_kv_sequence,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +34,34 @@ class DecodePathEvidence:
     steps: tuple[DecodeStepEvidence, ...]
     output_token_ids: tuple[int, ...]
     finish_reason: str
+
+
+def _validate_sampling_spec(spec: SupportedModelSpec, sampling: SamplingSpec) -> None:
+    if type(sampling) is not SamplingSpec or (
+        sampling.digest != GREEDY_SAMPLING_DIGEST
+        and (spec.runtime_dtype != "fp32" or sampling.digest != SAMPLE_SAMPLING_DIGEST)
+    ):
+        raise EvidenceError("sampling spec differs from the approved profile")
+
+
+def _validate_path(path: DecodePathEvidence) -> None:
+    if type(path) is not DecodePathEvidence or type(path.steps) is not tuple or any(
+        type(step) is not DecodeStepEvidence for step in path.steps
+    ):
+        raise EvidenceError("expected a normalized decode path and steps")
+
+
+def _check_finish(
+    spec: SupportedModelSpec, output: list[int], maximum: int, path: DecodePathEvidence, role: str,
+) -> str:
+    finish = "EOS" if output[-1] == spec.eos_token_id else "MAX_NEW_TOKENS"
+    if finish == "MAX_NEW_TOKENS" and len(output) != maximum:
+        raise EvidenceError(f"{role} stopped before EOS or the output limit")
+    if (type(path.output_token_ids) is not tuple or any(type(token) is not int for token in path.output_token_ids)
+            or path.output_token_ids != tuple(output) or type(path.finish_reason) is not str
+            or path.finish_reason != finish):
+        raise EvidenceError(f"{role} output token list or finish reason differs from replay")
+    return finish
 
 
 def _check_state(claimed: Mapping[str, object], state: SamplingState, label: str) -> None:
@@ -68,6 +99,48 @@ def _replay_step(
     return tensor, committed, decision.token_id
 
 
+def verify_policy_decode_path(
+    spec: SupportedModelSpec, *, case_id: str, input_token_ids: tuple[int, ...], max_new_tokens: int,
+    capacity_tokens: int, sampling_spec: SamplingSpec, path_id: str, path: DecodePathEvidence,
+) -> dict[str, object]:
+    """Recompute one path's entire free-running history from its checked logits."""
+    if path_id not in ("A", "B", "C"):
+        raise EvidenceError("free-running decode evidence requires an A, B or C path")
+    _validate_sampling_spec(spec, sampling_spec)
+    _validate_path(path)
+    validate_policy_request_geometry(spec, case_id=case_id, input_token_ids=input_token_ids,
+                                     max_new_tokens=max_new_tokens, capacity_tokens=capacity_tokens)
+    if not 1 <= len(path.steps) <= max_new_tokens:
+        raise EvidenceError(f"{path_id} step count is outside the output limit")
+    policy = legacy_policy(spec.runtime_dtype) if path_id == "A" else candidate_policy(spec.runtime_dtype)
+    state = SamplingState.for_request(case_id, sampling_spec)
+    output: list[int] = []
+    pins: list[str] = []
+    for index, step in enumerate(path.steps):
+        validate_policy_step_geometry(spec, step.kv, index=index, context=(*input_token_ids, *output),
+                                      policy_digest=policy.digest, cached=path_id == "C")
+        if path_id == "A" and step.kv.layers:
+            raise EvidenceError("A cannot supply candidate KV capture layers")
+        tensor, state, token = _replay_step(spec, sampling_spec, state, step, path_id)
+        output.append(token)
+        pins.append(tensor.raw_sha256)
+        del tensor
+        if token == spec.eos_token_id and index + 1 != len(path.steps):
+            raise EvidenceError(f"{path_id} continued after EOS")
+    finish = _check_finish(spec, output, max_new_tokens, path, path_id)
+    result: dict[str, object] = {
+        "schema_version": 1, "scope": "free-running-logits-evidence-only", "protocol_sha256": PROTOCOL_SHA256,
+        "model_spec_id": spec.spec_id, "runtime_dtype": spec.runtime_dtype, "case_id": case_id,
+        "input_digest": sha256_json({"schema_version": 1, "input_token_ids": list(input_token_ids)}),
+        "path_id": path_id, "policy_digest": policy.digest, "sampling_spec_digest": sampling_spec.digest,
+        "max_new_tokens": max_new_tokens, "capacity_tokens": capacity_tokens,
+        "output_token_ids": output, "finish_reason": finish, "full_logits_sha256": pins,
+        "final_state_digest": state.digest, "rng_draws_consumed": state.rng_draws_consumed,
+    }
+    result["verification_digest"] = sha256_json(result)
+    return result
+
+
 def verify_policy_decode_sequence(
     spec: SupportedModelSpec, *, case_id: str, input_token_ids: tuple[int, ...], max_new_tokens: int,
     capacity_tokens: int, sampling_spec: SamplingSpec, b_path: DecodePathEvidence, c_path: DecodePathEvidence,
@@ -77,16 +150,9 @@ def verify_policy_decode_sequence(
     The caller binds tensor IDs and case metadata to their archive. Each loader
     is called once so a verifier can discard full-context logits after each step.
     """
-    if type(sampling_spec) is not SamplingSpec or (
-        sampling_spec.digest != GREEDY_SAMPLING_DIGEST
-        and (spec.runtime_dtype != "fp32" or sampling_spec.digest != SAMPLE_SAMPLING_DIGEST)
-    ):
-        raise EvidenceError("sampling spec differs from the approved profile")
+    _validate_sampling_spec(spec, sampling_spec)
     for path in (b_path, c_path):
-        if type(path) is not DecodePathEvidence or type(path.steps) is not tuple or any(
-            type(step) is not DecodeStepEvidence for step in path.steps
-        ):
-            raise EvidenceError("B/C must supply normalized decode paths and steps")
+        _validate_path(path)
 
     kv = verify_policy_kv_sequence(
         spec, case_id=case_id, input_token_ids=input_token_ids, max_new_tokens=max_new_tokens,
@@ -122,12 +188,8 @@ def verify_policy_decode_sequence(
                     first_failure = {"step": index, "position": position, "comparison": metrics}
         del b, c
 
-    finish = "EOS" if output[-1] == spec.eos_token_id else "MAX_NEW_TOKENS"
-    for role, path in (("B", b_path), ("C", c_path)):
-        if (type(path.output_token_ids) is not tuple or any(type(token) is not int for token in path.output_token_ids)
-                or path.output_token_ids != tuple(output) or type(path.finish_reason) is not str
-                or path.finish_reason != finish):
-            raise EvidenceError(f"{role} output token list or finish reason differs from replay")
+    finish = _check_finish(spec, output, max_new_tokens, b_path, "B")
+    _check_finish(spec, output, max_new_tokens, c_path, "C")
 
     failed = bool(failures) or kv["hard_failure"] is True
     result: dict[str, object] = {
