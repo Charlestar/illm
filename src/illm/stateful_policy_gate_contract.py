@@ -48,6 +48,17 @@ LEGACY_POLICY_DIGESTS = (
     ("fp16", "dd24dfd7f032105cf80bc7927dfd64d2812c75d461426e736782c65166d56c6b"),
     ("fp32", "a1cc7a0e346d39907488e2f0fb15441f2a9eda56a33794a8dcd2568e1a772e4d"),
 )
+# Canonical ModelSpec and load-manifest digests pinned by protocol §3.2.
+REAL_POLICY_MODEL_AUTHORITIES = {
+    "bf16": (
+        "5a7536aa81d022f97f0444b8dc62db0a01ee728210b53d0dd8c01d825a8fef2d",
+        "28455d81be101e09a14e715c2cd00cc0ba0d896d49d621e33e758e4412ec1788",
+    ),
+    "fp16": (
+        "9c59b7f10476a4c1999e18c4a00bb3c39b8fcb1d26eacf85633e7856deef95e5",
+        "6c03078d12caf75d2e77fc8bf3899a970886b7d45e9cd6f0f00d0601e522e8c9",
+    ),
+}
 METRIC_REGISTRY_DIGEST = "18618f35bd4a9141de6d6191619150d0ce8121d31f37c7a7f1547a0a0136e3ce"
 
 CAPTURE_MANIFEST_SCHEMA_VERSION = 3

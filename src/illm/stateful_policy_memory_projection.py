@@ -19,23 +19,12 @@ from illm.numerical_policy import candidate_policy
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError, plain_path, strict_json
 from illm.reference_qualification import _fs
 from illm.stateful_benchmark import REAL_PROFILE_AUTHORITIES
-from illm.stateful_policy_gate_contract import PROTOCOL_SHA256
+from illm.stateful_policy_gate_contract import PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES
 
 
 _MAX_INPUT_BYTES = 512 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _PROFILE_DTYPES = {row["profile_sha256"]: row["runtime_dtype"] for row in REAL_PROFILE_AUTHORITIES.values()}
-# Canonical ModelSpec and load-manifest digests from the approved V0.2 protocol.
-_MODEL_AUTHORITIES = {
-    "bf16": (
-        "5a7536aa81d022f97f0444b8dc62db0a01ee728210b53d0dd8c01d825a8fef2d",
-        "28455d81be101e09a14e715c2cd00cc0ba0d896d49d621e33e758e4412ec1788",
-    ),
-    "fp16": (
-        "9c59b7f10476a4c1999e18c4a00bb3c39b8fcb1d26eacf85633e7856deef95e5",
-        "6c03078d12caf75d2e77fc8bf3899a970886b7d45e9cd6f0f00d0601e522e8c9",
-    ),
-}
 
 
 def _read_bounded(path: Path) -> bytes:
@@ -84,7 +73,7 @@ def project_policy_memory(
         raise NumericalEvidenceError("model profile differs from the locked V0.2 profiles")
     profile = strict_json(profile_raw, label=model_profile.name)
     capacity = profile["max_context_tokens"]
-    expected_spec_id, expected_manifest_digest = _MODEL_AUTHORITIES[runtime_dtype]
+    expected_spec_id, expected_manifest_digest = REAL_POLICY_MODEL_AUTHORITIES[runtime_dtype]
 
     spec_fields = _read_pinned_object(model_metadata / "model-spec.json", expected_spec_sha256)
     if spec_fields.pop("spec_id", None) != expected_spec_id or sha256_json(spec_fields) != expected_spec_id:
