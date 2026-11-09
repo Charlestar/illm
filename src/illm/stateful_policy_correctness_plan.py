@@ -258,6 +258,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     archive.add_argument("--reproduction-manifest-sha256", help="External pin for the reproduction manifest bytes")
     archive.add_argument("--per-op", type=Path, help="Per-op capture archive")
     archive.add_argument("--per-op-manifest-sha256", help="External pin for the per-op manifest bytes")
+    archive.add_argument("--per-op-reproduction", type=Path, help="Fixed-00 reproduction of the per-op archive")
+    archive.add_argument("--per-op-reproduction-manifest-sha256", help="External pin for the per-op reproduction manifest bytes")
     archive.add_argument("--compatibility", type=Path, help="A-history teacher-forced compatibility archive")
     archive.add_argument("--compatibility-manifest-sha256", help="External pin for the compatibility manifest bytes")
     args = parser.parse_args(argv)
@@ -292,6 +294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reproduction_root=args.reproduction, reproduction_manifest_sha256=args.reproduction_manifest_sha256,
                 per_op_root=args.per_op, per_op_manifest_sha256=args.per_op_manifest_sha256,
                 compatibility_root=args.compatibility, compatibility_manifest_sha256=args.compatibility_manifest_sha256,
+                per_op_reproduction_root=args.per_op_reproduction,
+                per_op_reproduction_manifest_sha256=args.per_op_reproduction_manifest_sha256,
             )
     except (OSError, ValueError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)

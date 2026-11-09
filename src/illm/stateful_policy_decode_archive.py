@@ -25,6 +25,7 @@ from illm.stateful_policy_release_documents import _read_bounded
 ARCHIVE_KIND = "illm-v02-policy-real-decode-archive-v1"
 REPRODUCTION_ARCHIVE_KIND = "illm-v02-policy-real-decode-reproduction-v1"
 PER_OP_ARCHIVE_KIND = "illm-v02-policy-real-op-archive-v1"
+PER_OP_REPRODUCTION_ARCHIVE_KIND = "illm-v02-policy-real-op-reproduction-v1"
 COMPATIBILITY_ARCHIVE_KIND = "illm-v02-policy-real-compatibility-archive-v1"
 _MANIFEST_LIMIT = 4 * 1024**2
 _MANIFEST_FIELDS = {
@@ -155,6 +156,53 @@ class _OpArchive:
         result["verification_digest"] = sha256_json(result)
         return result
 
+    def compare_reproduction(
+        self, root: Path, pin: str, manifest: Mapping[str, Any], fixed_case: Mapping[str, object],
+    ) -> dict[str, object]:
+        repeated = tuple(TensorPack.open_native(root / name, expected_manifest_sha256=manifest["packs"][name])
+                         for name in _PACKS)
+        reference = tuple(self._packs[name] for name in _PACKS)
+        comparisons, failures, first = _compare_pack_records(_REPRODUCTION_CASE_ID, reference, repeated)
+        incomplete = fixed_case["alignment_incomplete_reason"]
+        result: dict[str, object] = {
+            "scope": "fixed00-per-op-native-byte-parity-only", "case_id": _REPRODUCTION_CASE_ID,
+            "runtime_dtype": self._spec.runtime_dtype, "primary_manifest_sha256": manifest["primary_manifest_sha256"],
+            "primary_per_op_manifest_sha256": self._pin, "primary_per_op_pack_manifest_sha256": self._pack_pins,
+            "decode_reproduction_manifest_sha256": manifest["decode_reproduction_manifest_sha256"],
+            "per_op_reproduction_manifest_sha256": pin, "pack_manifest_sha256": manifest["packs"],
+            "status": "fail" if failures else "incomplete" if incomplete else "pass",
+            "hard_failure": bool(failures or incomplete), "alignment_incomplete_reason": incomplete,
+            "tensor_comparisons": comparisons, "tensor_failures": failures, "first_tensor_failure": first,
+            "process_independence_verified": False, "runtime_provenance_verified": False,
+        }
+        result["verification_digest"] = sha256_json(result)
+        return result
+
+
+def _compare_pack_records(
+    case_id: str, reference_packs: tuple[TensorPack, ...], repeated_packs: tuple[TensorPack, ...],
+) -> tuple[int, int, dict[str, object] | None]:
+    comparisons = failures = 0
+    first: dict[str, object] | None = None
+    for name, reference, repeated in zip(_PACKS, reference_packs, repeated_packs, strict=True):
+        expected_ids = {identifier for identifier in reference.records if identifier.split("/", 2)[1:2] == [case_id]}
+        actual_ids = set(repeated.records)
+        for identifier in sorted(expected_ids ^ actual_ids):
+            failures += 1
+            if first is None:
+                first = {"pack": name, "tensor_id": identifier,
+                         "reason": "missing_reproduction_tensor" if identifier in expected_ids else "extra_reproduction_tensor"}
+        for identifier in sorted(expected_ids & actual_ids):
+            comparisons += 1
+            left, right = reference.records[identifier], repeated.records[identifier]
+            same_layout = left["dtype"] == right["dtype"] and left["shape"] == right["shape"]
+            if not same_layout or reference.tensor_bytes(identifier) != repeated.tensor_bytes(identifier):
+                failures += 1
+                if first is None:
+                    first = {"pack": name, "tensor_id": identifier, "reason": "native_bytes" if same_layout else "layout",
+                             "expected_sha256": left["sha256"], "actual_sha256": right["sha256"]}
+    return comparisons, failures, first
+
 
 def _compare_reproduction(
     spec: SupportedModelSpec, root: Path, pin: str, manifest: Mapping[str, Any],
@@ -176,25 +224,7 @@ def _compare_reproduction(
 
     reference_digests, replay_digests = role_digests(primary_case), role_digests(case)
     mismatches = [role for role in reference_digests if reference_digests[role] != replay_digests[role]]
-    comparisons = failures = 0
-    first: dict[str, object] | None = None
-    for name, reference, repeated in zip(_PACKS, primary_packs, (candidate, native), strict=True):
-        expected_ids = {identifier for identifier in reference.records if identifier.split("/", 2)[1:2] == [case_id]}
-        actual_ids = set(repeated.records)
-        for identifier in sorted(expected_ids ^ actual_ids):
-            failures += 1
-            if first is None:
-                first = {"pack": name, "tensor_id": identifier,
-                         "reason": "missing_reproduction_tensor" if identifier in expected_ids else "extra_reproduction_tensor"}
-        for identifier in sorted(expected_ids & actual_ids):
-            comparisons += 1
-            left, right = reference.records[identifier], repeated.records[identifier]
-            same_layout = left["dtype"] == right["dtype"] and left["shape"] == right["shape"]
-            if not same_layout or reference.tensor_bytes(identifier) != repeated.tensor_bytes(identifier):
-                failures += 1
-                if first is None:
-                    first = {"pack": name, "tensor_id": identifier, "reason": "native_bytes" if same_layout else "layout",
-                             "expected_sha256": left["sha256"], "actual_sha256": right["sha256"]}
+    comparisons, failures, first = _compare_pack_records(case_id, primary_packs, (candidate, native))
 
     failed = bool(mismatches or failures)
     result: dict[str, Any] = {
@@ -215,6 +245,7 @@ def verify_policy_real_decode_archive(
     reproduction_root: Path | None = None, reproduction_manifest_sha256: str | None = None,
     per_op_root: Path | None = None, per_op_manifest_sha256: str | None = None,
     compatibility_root: Path | None = None, compatibility_manifest_sha256: str | None = None,
+    per_op_reproduction_root: Path | None = None, per_op_reproduction_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read every native tensor referenced by an aligned case and derive scoped facts.
 
@@ -224,6 +255,8 @@ def verify_policy_real_decode_archive(
 
     A per-op companion contains captures for the comparable prefill and first
     decode inputs. An unaligned first decode is reported as incomplete.
+    Per-op reproduction additionally compares all captured fixed-00 operator
+    bytes against the pinned primary per-op inventory.
     A compatibility companion compares on A's independently replayed history
     and retains finite tolerance misses on a separate report-only axis.
     """
@@ -253,6 +286,26 @@ def verify_policy_real_decode_archive(
             kind=COMPATIBILITY_ARCHIVE_KIND, fields={*_COMPANION_FIELDS, "cases"},
         )
         compatibility = (compat_root, compatibility_manifest_sha256, compat_manifest)
+    _require((per_op_reproduction_root is None) == (per_op_reproduction_manifest_sha256 is None),
+             "per-op reproduction root and manifest byte pin are both required")
+    per_op_reproduction = None
+    if per_op_reproduction_root is not None and per_op_reproduction_manifest_sha256 is not None:
+        if per_op is None or reproduction is None:
+            raise EvidenceError("per-op reproduction requires primary per-op and decode reproduction archives")
+        repeated_root = plain_path(_fs(per_op_reproduction_root))
+        companion_roots = (per_op[0], reproduction[0]) if compatibility is None else (per_op[0], reproduction[0], compatibility[0])
+        for companion_root in companion_roots:
+            _require(not repeated_root.is_relative_to(companion_root) and not companion_root.is_relative_to(repeated_root),
+                     "per-op reproduction and other companion roots must be separate")
+        repeated_manifest = _companion_manifest(
+            repeated_root, per_op_reproduction_manifest_sha256, root, manifest_sha256, value, label="per-op reproduction",
+            kind=PER_OP_REPRODUCTION_ARCHIVE_KIND,
+            fields={*_COMPANION_FIELDS, "primary_per_op_manifest_sha256", "decode_reproduction_manifest_sha256"},
+        )
+        _require(repeated_manifest["primary_per_op_manifest_sha256"] == per_op[1]
+                 and repeated_manifest["decode_reproduction_manifest_sha256"] == reproduction[1],
+                 "per-op reproduction companion manifest binding differs")
+        per_op_reproduction = (repeated_root, per_op_reproduction_manifest_sha256, repeated_manifest)
     golden = load_policy_real_golden(input_path, v01_release_root)
     expected_cases = golden["cases_by_dtype"][spec.runtime_dtype]["cases"]
     cases = value["cases"]
@@ -359,6 +412,12 @@ def verify_policy_real_decode_archive(
         result["per_op"] = op_report
         if op_report["hard_failure"] is True:
             result.update(status="fail", hard_failure=True)
+        if per_op_reproduction is not None:
+            op_replay_root, op_replay_pin, op_replay_manifest = per_op_reproduction
+            op_replay = op_archive.compare_reproduction(op_replay_root, op_replay_pin, op_replay_manifest, op_cases[0])
+            result["per_op_reproduction"] = op_replay
+            if op_replay["hard_failure"] is True:
+                result.update(status="fail", hard_failure=True)
     if compatibility is not None and forced_tapes is not None:
         forced_tapes.require_complete_inventory()
         _, compat_pin, compat_manifest = compatibility
