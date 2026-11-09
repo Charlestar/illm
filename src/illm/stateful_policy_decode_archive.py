@@ -22,6 +22,7 @@ from illm.stateful_policy_release_documents import _read_bounded
 
 
 ARCHIVE_KIND = "illm-v02-policy-real-decode-archive-v1"
+REPRODUCTION_ARCHIVE_KIND = "illm-v02-policy-real-decode-reproduction-v1"
 _MANIFEST_LIMIT = 4 * 1024**2
 _MANIFEST_FIELDS = {
     "schema_version", "report_kind", "protocol_sha256", "input_manifest_digest", "real_suite_digest",
@@ -31,6 +32,11 @@ _MANIFEST_FIELDS = {
 _CASE_FIELDS = ("case_id", "input_digest", "sampling_spec_digest")
 _ROLES = ("A", "B", "C")
 _PACKS = ("candidate", "native")
+_REPRODUCTION_CASE_ID = "fixed-greedy-00"
+_REPRODUCTION_BINDINGS = (
+    "protocol_sha256", "runtime_dtype", "model_spec_id", "weight_manifest_digest", "source_identity", "environment_manifest_digest",
+)
+_REPRODUCTION_FIELDS = {"schema_version", "report_kind", "primary_manifest_sha256", "packs", "case", *_REPRODUCTION_BINDINGS}
 
 
 def _require(condition: bool, reason: str) -> None:
@@ -44,14 +50,21 @@ def _closed(value: object, fields: set[str], label: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def _manifest(root: Path, expected_sha256: str, expected_source: Mapping[str, str] | None) -> tuple[dict[str, Any], SupportedModelSpec]:
+def _pinned_manifest(root: Path, expected_sha256: str, fields: set[str]) -> dict[str, Any]:
     _require(_digest(expected_sha256), "an external manifest byte SHA-256 is required")
     names = {"manifest.json", *_PACKS}
     _require(root.is_dir() and {item.name for item in islice(root.iterdir(), len(names) + 1)} == names,
              "root must contain exactly the manifest and two role packs")
     raw = _read_bounded(root / "manifest.json", _MANIFEST_LIMIT, label="real decode archive manifest")
     _require(sha256_bytes(raw) == expected_sha256, "manifest bytes differ from the external pin")
-    value = _closed(strict_json(raw.decode("utf-8"), label="real decode archive manifest"), _MANIFEST_FIELDS, "manifest")
+    value = _closed(strict_json(raw.decode("utf-8"), label="real decode archive manifest"), fields, "manifest")
+    packs = _closed(value["packs"], set(_PACKS), "pack byte pins")
+    _require(all(_digest(item) for item in packs.values()), "pack manifest byte pins are invalid")
+    return value
+
+
+def _manifest(root: Path, expected_sha256: str, expected_source: Mapping[str, str] | None) -> tuple[dict[str, Any], SupportedModelSpec]:
+    value = _pinned_manifest(root, expected_sha256, _MANIFEST_FIELDS)
     _require(type(value["schema_version"]) is int and value["schema_version"] == 1 and value["report_kind"] == ARCHIVE_KIND,
              "unsupported manifest schema or kind")
     _require(value["protocol_sha256"] == PROTOCOL_SHA256 and value["input_manifest_digest"] == INPUT_MANIFEST_DIGEST
@@ -61,9 +74,6 @@ def _manifest(root: Path, expected_sha256: str, expected_source: Mapping[str, st
              "invalid source or environment identity")
     if expected_source is not None:
         _require(source == dict(expected_source), "archive belongs to different source")
-    packs = _closed(value["packs"], set(_PACKS), "pack byte pins")
-    _require(all(_digest(item) for item in packs.values()), "pack manifest byte pins are invalid")
-
     fields = value["model_spec"]
     _require(isinstance(fields, dict), "model spec must be a complete descriptor")
     try:
@@ -81,17 +91,95 @@ def _sequence_claim(replayed: Mapping[str, object]) -> dict[str, object]:
     return {field: replayed[field] for field in ("output_token_ids", "finish_reason")}
 
 
+def _reproduction_manifest(
+    root: Path, pin: str, primary_root: Path, primary_pin: str, primary: Mapping[str, Any],
+) -> dict[str, Any]:
+    _require(not root.is_relative_to(primary_root) and not primary_root.is_relative_to(root),
+             "primary and reproduction roots must be separate")
+    value = _pinned_manifest(root, pin, _REPRODUCTION_FIELDS)
+    _require(type(value["schema_version"]) is int and value["schema_version"] == 1
+             and value["report_kind"] == REPRODUCTION_ARCHIVE_KIND, "unsupported reproduction schema or kind")
+    _require(value["primary_manifest_sha256"] == primary_pin and all(value[key] == primary[key] for key in _REPRODUCTION_BINDINGS),
+             "reproduction primary, dtype, model, source or environment binding differs")
+    case = _closed(value["case"], {*_CASE_FIELDS, "paths", "d_steps"}, "reproduction case")
+    _require(case["case_id"] == _REPRODUCTION_CASE_ID, "reproduction must contain fixed-greedy-00")
+    _closed(case["paths"], set(_ROLES), "reproduction roles")
+    return value
+
+
+def _compare_reproduction(
+    spec: SupportedModelSpec, root: Path, pin: str, manifest: Mapping[str, Any],
+    primary_case: Mapping[str, Any], primary_packs: tuple[TensorPack, TensorPack],
+) -> dict[str, Any]:
+    case_id = _REPRODUCTION_CASE_ID
+    case = manifest["case"]
+    _require(all(case[key] == primary_case[key] for key in _CASE_FIELDS), "reproduction case/input/sampling identity differs")
+    candidate = TensorPack.open_native(root / "candidate", expected_manifest_sha256=manifest["packs"]["candidate"])
+    native = TensorPack.open_native(root / "native", expected_manifest_sha256=manifest["packs"]["native"])
+    tapes = DecodeArchiveTapes(spec, candidate, native)
+    for role in _ROLES:
+        tapes.decode_path(case_id, role, case["paths"][role])
+    tapes.native_steps(case_id, case["d_steps"])
+    tapes.require_complete_inventory()
+
+    def role_digests(record: Mapping[str, Any]) -> dict[str, str]:
+        return {**{role: sha256_json(record["paths"][role]) for role in _ROLES}, "D-native": sha256_json(record["d_steps"])}
+
+    reference_digests, replay_digests = role_digests(primary_case), role_digests(case)
+    mismatches = [role for role in reference_digests if reference_digests[role] != replay_digests[role]]
+    comparisons = failures = 0
+    first: dict[str, object] | None = None
+    for name, reference, repeated in zip(_PACKS, primary_packs, (candidate, native), strict=True):
+        expected_ids = {identifier for identifier in reference.records if identifier.split("/", 2)[1:2] == [case_id]}
+        actual_ids = set(repeated.records)
+        for identifier in sorted(expected_ids ^ actual_ids):
+            failures += 1
+            if first is None:
+                first = {"pack": name, "tensor_id": identifier,
+                         "reason": "missing_reproduction_tensor" if identifier in expected_ids else "extra_reproduction_tensor"}
+        for identifier in sorted(expected_ids & actual_ids):
+            comparisons += 1
+            left, right = reference.records[identifier], repeated.records[identifier]
+            same_layout = left["dtype"] == right["dtype"] and left["shape"] == right["shape"]
+            if not same_layout or reference.tensor_bytes(identifier) != repeated.tensor_bytes(identifier):
+                failures += 1
+                if first is None:
+                    first = {"pack": name, "tensor_id": identifier, "reason": "native_bytes" if same_layout else "layout",
+                             "expected_sha256": left["sha256"], "actual_sha256": right["sha256"]}
+
+    failed = bool(mismatches or failures)
+    result: dict[str, Any] = {
+        "scope": "fixed00-decode-tape-and-native-byte-parity-only", "case_id": case_id, "runtime_dtype": spec.runtime_dtype,
+        "primary_manifest_sha256": manifest["primary_manifest_sha256"], "reproduction_manifest_sha256": pin,
+        "pack_manifest_sha256": manifest["packs"], "status": "fail" if failed else "pass", "hard_failure": failed,
+        "tensor_comparisons": comparisons, "tensor_failures": failures, "first_tensor_failure": first,
+        "primary_tape_digests": reference_digests, "reproduction_tape_digests": replay_digests, "metadata_mismatches": mismatches,
+        "process_independence_verified": False, "runtime_provenance_verified": False,
+    }
+    result["verification_digest"] = sha256_json(result)
+    return result
+
+
 def verify_policy_real_decode_archive(
     root: Path, *, manifest_sha256: str, input_path: Path, v01_release_root: Path,
     expected_source_identity: Mapping[str, str] | None = None,
+    reproduction_root: Path | None = None, reproduction_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read every native tensor referenced by an aligned case and derive scoped facts.
 
-    The manifest pin authenticates the bytes relative to the caller. Process,
-    device and worker provenance require independently checked runtime evidence.
+    The manifest pins bind the supplied archives. A matching reproduction
+    proves parity of the captured decode data. Process, device and worker
+    provenance require separately checked runtime evidence.
     """
     root = plain_path(_fs(root))
     value, spec = _manifest(root, manifest_sha256, expected_source_identity)
+    _require((reproduction_root is None) == (reproduction_manifest_sha256 is None),
+             "reproduction root and manifest byte pin are both required")
+    reproduction = None
+    if reproduction_root is not None and reproduction_manifest_sha256 is not None:
+        replay_root = plain_path(_fs(reproduction_root))
+        replay_manifest = _reproduction_manifest(replay_root, reproduction_manifest_sha256, root, manifest_sha256, value)
+        reproduction = (replay_root, reproduction_manifest_sha256, replay_manifest)
     golden = load_policy_real_golden(input_path, v01_release_root)
     expected_cases = golden["cases_by_dtype"][spec.runtime_dtype]["cases"]
     cases = value["cases"]
@@ -157,5 +245,11 @@ def verify_policy_real_decode_archive(
         "sequence_comparison": sequence, "cases": results, "status": "fail" if failed else "pass", "hard_failure": failed,
         "runtime_provenance_verified": False, "qualification_granted": False, "gpu_authorized": False,
     }
+    if reproduction is not None:
+        replay_root, replay_pin, replay_manifest = reproduction
+        report = _compare_reproduction(spec, replay_root, replay_pin, replay_manifest, checked_cases[0], (candidate, native))
+        result["reproduction"] = report
+        if report["hard_failure"]:
+            result.update(status="fail", hard_failure=True)
     result["verification_digest"] = sha256_json(result)
     return result

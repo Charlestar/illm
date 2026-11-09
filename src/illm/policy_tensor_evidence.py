@@ -704,12 +704,14 @@ class TensorPack:
             raise EvidenceError("manifest file hash or size mismatch")
         return tuple(records)
 
-    def tensor(self, tensor_id: str) -> EvidenceTensor:
+    def _record(self, tensor_id: str) -> _Record:
         checked_id = _validate_id(tensor_id)
         try:
-            record = self._by_id[checked_id]
+            return self._by_id[checked_id]
         except KeyError as exc:
             raise EvidenceError("tensor id is absent from pack") from exc
+
+    def _read_raw(self, record: _Record) -> bytes:
         path = self._root / "data.bin"
         try:
             with (_open_regular_file(path) if self._native else path.open("rb")) as stream:
@@ -719,7 +721,15 @@ class TensorPack:
             raise EvidenceError("cannot read tensor payload") from exc
         if len(raw) != record.length or _sha256_bytes(raw) != record.sha256:
             raise EvidenceError("tensor payload changed after pack validation")
-        return _tensor_from_raw(record.dtype, record.shape, raw)
+        return raw
+
+    def tensor_bytes(self, tensor_id: str) -> bytes:
+        """Read and verify the original storage bytes without decoding floats."""
+        return self._read_raw(self._record(tensor_id))
+
+    def tensor(self, tensor_id: str) -> EvidenceTensor:
+        record = self._record(tensor_id)
+        return _tensor_from_raw(record.dtype, record.shape, self._read_raw(record))
 
 
 def slice_position(tensor: EvidenceTensor, op: str, position: int) -> EvidenceTensor:

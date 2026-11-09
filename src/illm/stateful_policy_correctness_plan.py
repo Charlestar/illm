@@ -254,6 +254,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     archive.add_argument("archive", type=Path)
     archive.add_argument("--archive-manifest-sha256", required=True)
     archive.add_argument("--source-root", type=Path)
+    archive.add_argument("--reproduction", type=Path, help="Fixed-00 reproduction archive")
+    archive.add_argument("--reproduction-manifest-sha256", help="External pin for the reproduction manifest bytes")
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
@@ -283,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.archive, manifest_sha256=args.archive_manifest_sha256, input_path=args.input_manifest,
                 v01_release_root=args.v01_release,
                 expected_source_identity=reference_source_identity(args.source_root) if args.source_root else None,
+                reproduction_root=args.reproduction, reproduction_manifest_sha256=args.reproduction_manifest_sha256,
             )
     except (OSError, ValueError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)
