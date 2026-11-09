@@ -20,9 +20,9 @@ import sys
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, NoReturn, Sequence, cast
+from typing import Any, Callable, Mapping, NoReturn, Sequence, cast
 
-from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
+from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_file, sha256_json
 from illm.capture.reference import ReferenceCaptureBundle
 from illm.domain.errors import ErrorCode, IllmError
 from illm.domain.reference_events import ReferenceEventKind as K
@@ -93,7 +93,7 @@ def _fs(path: Path) -> Path:
     return Path("\\\\?\\UNC\\" + raw[2:] if raw.startswith("\\\\") else "\\\\?\\" + raw)
 
 
-def _object(path: Path) -> dict[str, Any]:
+def _object(path: Path, *, read_bytes: Callable[[Path], bytes] | None = None) -> dict[str, Any]:
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
@@ -106,7 +106,8 @@ def _object(path: Path) -> dict[str, Any]:
         _fail(f"non-finite JSON constant in qualification evidence: {value}")
 
     try:
-        result = json.loads(_fs(path).read_text(encoding="utf-8"), object_pairs_hook=unique, parse_constant=constant)
+        raw = _fs(path).read_text(encoding="utf-8") if read_bytes is None else read_bytes(path).decode("utf-8")
+        result = json.loads(raw, object_pairs_hook=unique, parse_constant=constant)
     except (OSError, ValueError, UnicodeError) as exc:
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "qualification JSON artifact is unreadable", {"file": path.name}) from exc
     if not isinstance(result, dict):
@@ -236,20 +237,25 @@ def _verify_source(root: Path, expected: Mapping[str, str] | None) -> tuple[dict
     return identity, versions
 
 
-def _verify_toolchain(root: Path, identity: Mapping[str, str], versions: dict[str, str]) -> dict[str, Any]:
-    toolchain = _object(root / "toolchain.json")
+def _verify_toolchain(
+    root: Path, identity: Mapping[str, str], versions: dict[str, str],
+    *, read_bytes: Callable[[Path], bytes] | None = None,
+) -> dict[str, Any]:
+    toolchain = _object(root / "toolchain.json", read_bytes=read_bytes)
     _signed(toolchain, "manifest_digest")
     if type(toolchain.get("schema_version")) is not int or toolchain["schema_version"] != 1 or toolchain.get("finalized") is not True:
         _fail("reference qualification requires a finalized schema1 runtime", ErrorCode.TOOLCHAIN_MISMATCH)
     runtime_id = toolchain.get("runtime_profile_id")
     if runtime_id not in RUNTIME_LOCKS or toolchain.get("runtime_lock_digest") != RUNTIME_LOCKS[runtime_id]:
         _fail("runtime profile/lock is not pinned by V0.1", ErrorCode.TOOLCHAIN_MISMATCH)
-    lock = _object(root / "locks" / "runtime-lock.json")
+    lock_path = root / "locks" / "runtime-lock.json"
+    lock = _object(lock_path, read_bytes=read_bytes)
     _signed(lock, "lock_digest")
     if lock.get("schema_version") != 1 or lock.get("kind") != "illm-runtime-artifact-lock" or lock.get("profile_id") != runtime_id or lock["lock_digest"] != toolchain["runtime_lock_digest"]:
         _fail("embedded runtime lock differs from toolchain")
-    provenance = _object(root / "source-provenance.json")
-    if sha256_file(root / "locks" / "runtime-lock.json") != provenance["project_files"].get(f"runtime/artifacts/{runtime_id}.json"):
+    provenance = _object(root / "source-provenance.json", read_bytes=read_bytes)
+    lock_sha256 = sha256_file(lock_path) if read_bytes is None else sha256_bytes(read_bytes(lock_path))
+    if lock_sha256 != provenance["project_files"].get(f"runtime/artifacts/{runtime_id}.json"):
         _fail("embedded runtime lock differs from source file authority")
     if any(toolchain.get(name) != identity[name] for name in ("project_root_digest", "bootstrap_digest")) or toolchain.get("lock_digest") != sha256_json({"base_lock_digest": identity["base_lock_digest"], "runtime_lock_digest": toolchain["runtime_lock_digest"]}):
         _fail("toolchain source/base/runtime lock identity mismatch", ErrorCode.TOOLCHAIN_MISMATCH)

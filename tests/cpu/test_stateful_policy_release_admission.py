@@ -202,6 +202,51 @@ def test_offered_gpu_slot_is_inert_even_with_a_forged_pass(evidence: _AdmissionF
     assert bogus.exists() is exists
 
 
+@pytest.mark.parametrize("status", ["pass", "fail", "incomplete"])
+def test_gpu_components_are_read_under_the_current_source_without_admission(
+    evidence: _AdmissionFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,
+) -> None:
+    root = tmp_path / "gpu-components"
+    root.mkdir()
+    pin = "a" * 64
+    facts = {
+        "scope": "gpu-release-components-only", "verification_digest": "b" * 64, "components_result": status,
+        "hard_gate_result": "fail" if status == "fail" else "incomplete", "sequence_compatibility": "pass",
+        "legacy_elementwise_compatibility": "fail", "benchmark_report_digests": {"bf16-tuning": "c" * 64},
+        "remaining_gpu_gates": ["worker_provenance_and_process_independence"],
+    }
+    calls: list[dict[str, Any]] = []
+
+    def verify(path: Path, **kwargs: Any) -> dict[str, Any]:
+        assert path.samefile(root)
+        calls.append(kwargs)
+        return {**facts, "internal_detail": "kept in the component report"}
+
+    monkeypatch.setattr(admission, "verify_policy_gpu_components", verify)
+    result = admission.evaluate_policy_release_admission(
+        **evidence.inputs, gpu_components_root=root, gpu_components_manifest_sha256=pin,
+    )
+    _assert_no_go(result)
+    assert result["gpu_components"] == facts and result["gpu_profile"]["status"] == "missing"
+    assert calls == [{
+        "manifest_sha256": pin, "expected_source_identity": evidence.metadata["source_identity"],
+        "v01_release_root": evidence.inputs["source_root"] / "release" / "v0.1.0",
+    }]
+    assert ("gpu_component_readback_" + status in result["blockers"]) is (status != "pass")
+
+
+@pytest.mark.parametrize("only_pin", [False, True])
+def test_gpu_components_root_and_pin_are_an_explicit_pair(
+    evidence: _AdmissionFixture, tmp_path: Path, only_pin: bool,
+) -> None:
+    kwargs: dict[str, Any] = (
+        {"gpu_components_manifest_sha256": "a" * 64} if only_pin else {"gpu_components_root": tmp_path / "gpu"}
+    )
+    with pytest.raises(ValueError, match="root and external manifest byte pin are both required"):
+        admission.evaluate_policy_release_admission(**evidence.inputs, **kwargs)
+    assert not evidence.cpu_calls
+
+
 def _builder() -> ModuleType:
     spec = importlib.util.spec_from_file_location("v02_build_admission_unit", _ROOT / "scripts/build_v02_release.py")
     assert spec is not None and spec.loader is not None

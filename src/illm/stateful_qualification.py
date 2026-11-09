@@ -17,9 +17,9 @@ import shutil
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, NoReturn, Sequence, cast
+from typing import Any, Callable, Mapping, NoReturn, Sequence, cast
 
-from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
+from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_file, sha256_json
 from illm.capture.streaming import StreamingCaptureBundle
 from illm.domain.errors import ErrorCode, IllmError
 from illm.metrics import metric_registry, registry_conformance, registry_digest, validate_metric_registry
@@ -155,9 +155,10 @@ def stateful_source_identity(project_root: Path) -> dict[str, str]:
 
 def _verify_v02_source(
     root: Path, expected: Mapping[str, str] | None,
+    *, read_bytes: Callable[[Path], bytes] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Read schema1 provenance with a V0.2-only package-version guard."""
-    provenance = _object(root / "source-provenance.json")
+    provenance = _object(root / "source-provenance.json", read_bytes=read_bytes)
     expected_fields = {
         "schema_version", "project_files", "base_lock_files", "project_name",
         "project_version", "source_identity",
@@ -184,9 +185,12 @@ def _verify_v02_source(
     versions: dict[str, str] = {}
     for name in BASE_LOCKS:
         path = root / "locks" / name
-        if sha256_file(path) != base[name] or files[name] != base[name]:
+        raw = read_bytes(path) if read_bytes is not None else None
+        lock_sha256 = sha256_file(path) if raw is None else sha256_bytes(raw)
+        if lock_sha256 != base[name] or files[name] != base[name]:
             _fail("embedded V0.2 base lock differs from source provenance")
-        for line in path.read_text(encoding="utf-8").splitlines():
+        lock_text = path.read_text(encoding="utf-8") if raw is None else raw.decode("utf-8")
+        for line in lock_text.splitlines():
             match = re.match(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", line.strip())
             if match:
                 package = re.sub(r"[-_.]+", "-", match[1]).lower()
@@ -197,9 +201,12 @@ def _verify_v02_source(
     if provenance.get("project_name") != "illm" or not isinstance(version, str) or _V02_VERSION.fullmatch(version) is None:
         _fail("qualification project package identity is not V0.2")
     project_path = root / "locks" / "pyproject.toml"
-    if sha256_file(project_path) != files["pyproject.toml"]:
+    project_raw = read_bytes(project_path) if read_bytes is not None else None
+    project_sha256 = sha256_file(project_path) if project_raw is None else sha256_bytes(project_raw)
+    if project_sha256 != files["pyproject.toml"]:
         _fail("embedded V0.2 project metadata differs from source provenance")
-    project = tomllib.loads(project_path.read_text(encoding="utf-8"))["project"]
+    project_text = project_path.read_text(encoding="utf-8") if project_raw is None else project_raw.decode("utf-8")
+    project = tomllib.loads(project_text)["project"]
     if project.get("name") != "illm" or project.get("version") != version:
         _fail("qualified V0.2 name/version differs from package metadata")
     versions["illm"] = version

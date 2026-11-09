@@ -242,6 +242,7 @@ def _compare_reproduction(
 def verify_policy_real_decode_archive(
     root: Path, *, manifest_sha256: str, input_path: Path, v01_release_root: Path,
     expected_source_identity: Mapping[str, str] | None = None,
+    expected_environment_manifest_digest: str | None = None, expected_runtime_dtype: str | None = None,
     reproduction_root: Path | None = None, reproduction_manifest_sha256: str | None = None,
     per_op_root: Path | None = None, per_op_manifest_sha256: str | None = None,
     compatibility_root: Path | None = None, compatibility_manifest_sha256: str | None = None,
@@ -262,6 +263,11 @@ def verify_policy_real_decode_archive(
     """
     root = plain_path(_fs(root))
     value, spec = _manifest(root, manifest_sha256, expected_source_identity)
+    if expected_environment_manifest_digest is not None:
+        _require(value["environment_manifest_digest"] == expected_environment_manifest_digest,
+                 "archive belongs to a different environment")
+    if expected_runtime_dtype is not None:
+        _require(spec.runtime_dtype == expected_runtime_dtype, "archive belongs to a different runtime dtype")
     _require((reproduction_root is None) == (reproduction_manifest_sha256 is None),
              "reproduction root and manifest byte pin are both required")
     reproduction = None

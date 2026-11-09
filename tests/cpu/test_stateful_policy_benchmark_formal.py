@@ -330,6 +330,22 @@ def _seal_manifest(root: Path, manifest: dict[str, Any]) -> str:
     return sha256_bytes(raw)
 
 
+def _expected_environment(manifest: dict[str, Any]) -> dict[str, Any]:
+    toolchain = manifest["execution_binding"]["toolchain"]
+    hardware = manifest["hardware"]
+    return {
+        "source_identity": dict(manifest["source_identity"]),
+        "project_version": manifest["engine_version"],
+        "toolchain_manifest_digest": toolchain["manifest_digest"],
+        "environment_id": toolchain["environment_id"], "lock_digest": toolchain["lock_digest"],
+        "runtime_profile_id": "py312-linux-x86_64-cu126",
+        "runtime_probe": {
+            "device": "cuda", "gpu_name": hardware["gpu_name"], "device_capability": hardware["compute_capability"],
+            "cuda_build": hardware["cuda_runtime"], "torch": hardware["torch_version"],
+        },
+    }
+
+
 def test_portable_cli_recomputes_four_cell_digests_with_no_execution_authority(
     evidence: _Evidence, replayed: list[tuple[Path, dict[str, Any]]], capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -337,6 +353,7 @@ def test_portable_cli_recomputes_four_cell_digests_with_no_execution_authority(
     result = archive.verify_formal_benchmark_archive(
         root, manifest_sha256=pin, expected_source_identity=manifest["source_identity"],
         expected_toolchain_manifest_digest=manifest["execution_binding"]["toolchain"]["manifest_digest"],
+        expected_environment=_expected_environment(manifest), expected_git_commit=manifest["git_commit"],
     )
     assert archive.main([str(root), "--manifest-sha256", pin]) == 0
     captured = capsys.readouterr()
@@ -345,6 +362,44 @@ def test_portable_cli_recomputes_four_cell_digests_with_no_execution_authority(
     assert result["archive_manifest_sha256"] == pin and set(result["cell_reports"]) == _CELLS
     assert result["verification_digest"] == sha256_json({k: v for k, v in result.items() if k != "verification_digest"})
     assert result["runtime_provenance_verified"] is result["qualification_granted"] is result["gpu_authorized"] is False
+
+
+@pytest.mark.parametrize(("field", "mismatch", "error"), [
+    ("source_identity", {}, "source identity differs"),
+    ("project_version", "0.2.0.dev1", "runtime or project version differs"),
+    ("runtime_profile_id", "py312-linux-x86_64-cpu", "runtime or project version differs"),
+    ("toolchain_manifest_digest", "0" * 64, "toolchain identity differs"),
+    ("environment_id", "another-environment", "toolchain identity differs"),
+    ("lock_digest", "0" * 64, "toolchain identity differs"),
+    ("runtime_probe.device", "cpu", "differs from the portable environment probe"),
+    ("runtime_probe.gpu_name", "other GPU", "differs from the portable environment probe"),
+    ("runtime_probe.device_capability", [9, 0], "differs from the portable environment probe"),
+    ("runtime_probe.cuda_build", "12.7", "differs from the portable environment probe"),
+    ("runtime_probe.torch", "2.8.0+cpu", "differs from the portable environment probe"),
+])
+def test_portable_environment_must_match_before_benchmark_replay(
+    evidence: _Evidence, replayed: list[tuple[Path, dict[str, Any]]],
+    field: str, mismatch: object, error: str,
+) -> None:
+    root, manifest, pin = _write_archive(evidence)
+    expected = _expected_environment(manifest)
+    parent, separator, name = field.partition(".")
+    if separator:
+        expected[parent][name] = mismatch
+    else:
+        expected[field] = mismatch
+    with pytest.raises(ValueError, match=error):
+        archive.verify_formal_benchmark_archive(root, manifest_sha256=pin, expected_environment=expected)
+    assert not replayed
+
+
+def test_portable_benchmark_requires_expected_git_commit(
+    evidence: _Evidence, replayed: list[tuple[Path, dict[str, Any]]],
+) -> None:
+    root, _, pin = _write_archive(evidence)
+    with pytest.raises(ValueError, match="different git commit"):
+        archive.verify_formal_benchmark_archive(root, manifest_sha256=pin, expected_git_commit="0" * 40)
+    assert not replayed
 
 
 @pytest.mark.parametrize("fault", ["source", "device-capacity", "capture-observation"])

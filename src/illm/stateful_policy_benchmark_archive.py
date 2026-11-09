@@ -17,7 +17,9 @@ from illm.policy_cpu_numerical_contract import NumericalEvidenceError, plain_pat
 from illm.reference_qualification import SOURCE_FIELDS, _digest, _fs
 from illm.stateful_policy_benchmark_allocator import PolicyMemoryAuthority
 from illm.stateful_policy_benchmark_formal import derive_formal_benchmark
-from illm.stateful_policy_gate_contract import METRIC_REGISTRY_DIGEST, PROTOCOL_SHA256
+from illm.stateful_policy_gate_contract import (
+    METRIC_REGISTRY_DIGEST, POLICY_GPU_PROFILE_ID, POLICY_PROFILE_RUNTIME_IDS, PROTOCOL_SHA256,
+)
 from illm.stateful_policy_release_documents import _read_bounded
 from illm.stateful_qualification import _V02_VERSION
 
@@ -97,11 +99,30 @@ def _check_hardware(hardware: dict[str, Any], environment: Mapping[str, Any], bu
     _require(type(budget) is int and 0 < budget <= total_bytes, "configured memory budget is outside the recorded device capacity")
 
 
+def _check_expected_environment(
+    manifest: Mapping[str, Any], binding: Mapping[str, Any], hardware: Mapping[str, Any], expected: Mapping[str, Any],
+) -> None:
+    _require(expected.get("source_identity") == manifest["source_identity"], "portable environment source identity differs")
+    _require(expected.get("runtime_profile_id") == POLICY_PROFILE_RUNTIME_IDS[POLICY_GPU_PROFILE_ID]
+             and expected.get("project_version") == manifest["engine_version"], "portable environment runtime or project version differs")
+    toolchain = binding["toolchain"]
+    _require(toolchain["manifest_digest"] == expected.get("toolchain_manifest_digest")
+             and toolchain["environment_id"] == expected.get("environment_id")
+             and toolchain["lock_digest"] == expected.get("lock_digest"), "portable environment toolchain identity differs")
+    probe = expected.get("runtime_probe")
+    _require(isinstance(probe, Mapping) and probe.get("device") == "cuda"
+             and probe.get("gpu_name") == hardware["gpu_name"]
+             and probe.get("device_capability") == hardware["compute_capability"]
+             and probe.get("cuda_build") == hardware["cuda_runtime"]
+             and probe.get("torch") == hardware["torch_version"], "benchmark hardware or software differs from the portable environment probe")
+
+
 def verify_formal_benchmark_archive(
     root: Path, *, manifest_sha256: str, expected_source_identity: Mapping[str, str] | None = None,
     expected_toolchain_manifest_digest: str | None = None,
+    expected_environment: Mapping[str, Any] | None = None, expected_git_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Derive formal benchmark facts from a portable archive and external byte pin."""
+    """Derive formal benchmark facts, optionally joining a verified portable environment."""
     _require(_digest(manifest_sha256), "an external manifest byte SHA-256 is required")
     root = _directory(root, _ROOT_FILES)
     raw = _pinned_bytes(root / "manifest.json", manifest_sha256, _MANIFEST_LIMIT)
@@ -113,6 +134,8 @@ def verify_formal_benchmark_archive(
     _require(type(manifest["git_commit"]) is str and _GIT_COMMIT.fullmatch(manifest["git_commit"]) is not None
              and type(manifest["engine_version"]) is str and _V02_VERSION.fullmatch(manifest["engine_version"]) is not None,
              "git commit or engine version is invalid")
+    if expected_git_commit is not None:
+        _require(manifest["git_commit"] == expected_git_commit, "benchmark archive belongs to a different git commit")
 
     source = _closed(manifest["source_identity"], SOURCE_FIELDS, "source identity")
     _require(all(_digest(pin) for pin in source.values()), "source identity must contain three SHA-256 digests")
@@ -125,6 +148,8 @@ def verify_formal_benchmark_archive(
                  "execution binding belongs to a different toolchain")
     hardware = _closed(manifest["hardware"], _HARDWARE_FIELDS, "hardware")
     _check_hardware(hardware, binding["environment"], manifest["memory_budget_bytes"])
+    if expected_environment is not None:
+        _check_expected_environment(manifest, binding, hardware, expected_environment)
 
     file_paths = {*_INPUT_FILES, *(f"models/{dtype}/{name}" for dtype in _DTYPES for name in _MODEL_FILES)}
     files = _closed(manifest["files"], file_paths, "file pins")

@@ -1,7 +1,7 @@
 """Audit policy-aware V0.2 release admission without staging a candidate.
 
-This entry point verifies the available raw CPU and occupancy prerequisites.
-The GPU reader and release authority are unavailable. A valid refusal exits 2.
+This entry point verifies available CPU, occupancy and GPU component evidence.
+Full GPU qualification and release assembly remain gated. A valid refusal exits 2.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER, verify_policy_
 from illm.stateful_policy_gate_contract import (
     APPROVAL_SHA256, POLICY_GPU_DEFERRED_REASON, POLICY_GPU_PROFILE_ID, PROTOCOL_SHA256,
 )
+from illm.stateful_policy_gpu_components import verify_policy_gpu_components
 from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, SCHEMA_VERSION
 from illm.stateful_policy_release_documents import _FROZEN_DIGESTS, _bound_document_snapshot, _json_object, _read_bounded
 from illm.stateful_policy_release_spec import verify_frozen_v02_policy_spec_bytes
@@ -79,8 +80,11 @@ def evaluate_policy_release_admission(
     *, source_root: Path, windows_profile: Path, linux_profile: Path, rollback: Path,
     occupancy_ledger: Path, occupancy_receipts: Path, expected_ledger_sha256: str,
     documentation_root: Path | None = None, gpu_profile: Path | None = None,
+    gpu_components_root: Path | None = None, gpu_components_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read source-bound evidence and explain why policy assembly cannot proceed."""
+    _require((gpu_components_root is None) == (gpu_components_manifest_sha256 is None),
+             "GPU components root and external manifest byte pin are both required")
     source_root = plain_path(source_root)
     provenance = _source_provenance(source_root)
     expected = cast(dict[str, str], provenance["source_identity"])
@@ -120,7 +124,7 @@ def evaluate_policy_release_admission(
         )
         cpu = {"status": "verified", "report_digest": checked["report_digest"], "facts": checked}
 
-    # No supplied file can provide the missing GPU reader. Do not touch its path.
+    # A full profile offer is reserved for the eventual qualification reader.
     gpu = {"profile_id": POLICY_GPU_PROFILE_ID,
            "status": "missing" if gpu_profile is None else "rejected_unverified",
            "reason": POLICY_GPU_DEFERRED_REASON if gpu_profile is None else "policy_gpu_profile_reader_unavailable"}
@@ -145,6 +149,20 @@ def evaluate_policy_release_admission(
                    "unresolved_reasons": history["unresolved_reasons"], "preflight_digest": budget_preflight["preflight_digest"]},
         "blockers": blockers, "gpu_authorized": False, "candidate_sealable": False, "release_candidate_created": False,
     }
+    if gpu_components_root is not None and gpu_components_manifest_sha256 is not None:
+        components_root = plain_path(_fs(gpu_components_root))
+        _require(all(not components_root.is_relative_to(path) and not path.is_relative_to(components_root) for path in roots),
+                 "GPU components, CPU and rollback roots must be separate")
+        components = verify_policy_gpu_components(
+            components_root, manifest_sha256=gpu_components_manifest_sha256,
+            expected_source_identity=expected, v01_release_root=source_root / "release" / "v0.1.0",
+        )
+        result["gpu_components"] = {name: components[name] for name in (
+            "scope", "verification_digest", "components_result", "hard_gate_result", "sequence_compatibility",
+            "legacy_elementwise_compatibility", "benchmark_report_digests", "remaining_gpu_gates",
+        )}
+        if components["components_result"] != "pass":
+            blockers.append("gpu_component_readback_" + components["components_result"])
     result["admission_digest"] = sha256_json(result)
     return result
 
@@ -157,12 +175,15 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
     parser.add_argument("--ledger-sha256", required=True)
     parser.add_argument("--documentation-root", type=Path)
     parser.add_argument("--gpu-profile", type=Path, help="An offered GPU evidence slot. No file is opened without a reader.")
+    parser.add_argument("--gpu-components", type=Path, help="Read the archived numerical, environment and benchmark components")
+    parser.add_argument("--gpu-components-manifest-sha256", help="External pin for the GPU component manifest bytes")
     args = parser.parse_args(argv)
     try:
         result = evaluate_policy_release_admission(
             source_root=args.source_root, windows_profile=args.windows_profile, linux_profile=args.linux_profile,
             rollback=args.rollback, occupancy_ledger=args.occupancy_ledger, occupancy_receipts=args.occupancy_receipts,
             expected_ledger_sha256=args.ledger_sha256, documentation_root=args.documentation_root, gpu_profile=args.gpu_profile,
+            gpu_components_root=args.gpu_components, gpu_components_manifest_sha256=args.gpu_components_manifest_sha256,
         )
     except (OSError, ValueError, TypeError, KeyError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "candidate_sealable": False}), file=sys.stderr)
