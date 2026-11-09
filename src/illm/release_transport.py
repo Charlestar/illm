@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import BinaryIO, NoReturn, cast
 
 from illm.canonical import canonical_json_bytes
@@ -163,10 +164,14 @@ def _roots(source: Path, destination: Path) -> tuple[Path, Path]:
         _fail("transport source and destination parent must be ordinary directories")
     if destination.is_relative_to(source) or source.is_relative_to(destination) or destination.exists():
         _fail("transport destination must be fresh and disjoint from the source")
-    source_info = source.stat()
-    if any(os.path.samestat(source_info, parent.stat()) for parent in destination.parents):
-        _fail("transport destination aliases the source directory tree")
+    _check_output_parent(source, destination.parent)
     return source, destination
+
+
+def _check_output_parent(source: Path, parent: Path) -> None:
+    source_info = source.stat()
+    if any(os.path.samestat(source_info, directory.stat()) for directory in (parent, *parent.parents)):
+        _fail("transport destination aliases the source directory tree")
 
 
 def _begin(destination: Path) -> tuple[Path, os.stat_result]:
@@ -321,6 +326,21 @@ def restore_transport(source: Path, destination: Path, *, manifest_sha256: str, 
         _fail("restored transport inventory differs")
     _check_parts(source, members)
     _finish(marker, marker_identity)
+
+
+@contextmanager
+def materialized_transport(
+    source: Path, *, manifest_sha256: str, limits: TransportLimits, scratch_parent: Path,
+) -> Iterator[Path]:
+    """Yield a verified local restoration and clean only the owned temporary tree."""
+    source, scratch_parent = _plain(source), _plain(scratch_parent)
+    if not source.is_dir() or not scratch_parent.is_dir():
+        _fail("transport and scratch parent must be ordinary directories")
+    _check_output_parent(source, scratch_parent)
+    with TemporaryDirectory(prefix="illm-release-verify-", dir=scratch_parent) as scratch:
+        restored = Path(scratch) / "restored"
+        restore_transport(source, restored, manifest_sha256=manifest_sha256, limits=limits)
+        yield restored
 
 
 def main(argv: Sequence[str] | None = None) -> int:

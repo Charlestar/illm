@@ -15,6 +15,7 @@ from illm.cli import main
 from illm.domain.errors import IllmError
 from illm.qualification import create_profile_evidence, parse_junit, verify_profile_evidence
 from illm.release import verify_release_bundle, verify_release_manifest, write_verified_release_state
+from illm.release_transport import TransportLimits, pack_transport
 from illm.toy import run_toy_scheduler
 
 
@@ -134,6 +135,43 @@ def test_manifest_alone_is_not_a_qualified_bundle(release_bundle: Path, tmp_path
     with pytest.raises(IllmError):
         verify_release_bundle(path)
     assert main(["release", "verify", str(path)]) == 64
+
+
+def _verify_transport_args(archive: Path, digest: str, scratch: Path) -> list[str]:
+    return ["release", "verify-transport", str(archive), "--manifest-sha256", digest,
+            "--max-expanded-bytes", str(32 * 1024**2), "--max-packed-bytes", str(32 * 1024**2),
+            "--scratch-parent", str(scratch)]
+
+
+def test_published_release_verifies_after_transport(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source = Path(__file__).resolve().parents[2] / "release/v0.0.0"
+    archive, scratch = tmp_path / "packed", tmp_path / "scratch"
+    scratch.mkdir()
+    baseline = verify_release_bundle(source / "manifest.json")
+    digest = pack_transport(source, archive, limits=TransportLimits(32 * 1024**2, 32 * 1024**2))
+    args = _verify_transport_args(archive, digest, scratch)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out) == baseline
+    assert not list(scratch.iterdir())
+    assert main([*args, "--require-current-source"]) == 78
+    assert json.loads(capsys.readouterr().err)["code"] == "UNSUPPORTED_SCHEMA"
+    assert not list(scratch.iterdir())
+
+
+def test_successful_transport_cannot_bypass_release_evidence(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source, archive, scratch = (tmp_path / name for name in ("source", "packed", "scratch"))
+    source.mkdir()
+    scratch.mkdir()
+    published = Path(__file__).resolve().parents[2] / "release/v0.0.0/manifest.json"
+    shutil.copyfile(published, source / "manifest.json")
+    digest = pack_transport(source, archive, limits=TransportLimits(32 * 1024**2, 32 * 1024**2))
+    assert main(_verify_transport_args(archive, digest, scratch)) == 64
+    assert json.loads(capsys.readouterr().err)["code"] == "INVALID_ARGUMENT"
+    assert not list(scratch.iterdir())
+
+    assert main(_verify_transport_args(archive, digest, archive)) == 64
+    assert "aliases the source" in json.loads(capsys.readouterr().err)["message"]
+    assert {path.name for path in archive.iterdir()} == {"manifest.json", "parts"}
 
 
 @pytest.mark.parametrize("relative", [

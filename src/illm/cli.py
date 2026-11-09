@@ -6,7 +6,7 @@ import json
 import secrets
 import sys
 from pathlib import Path
-from typing import NoReturn, Sequence
+from typing import Any, NoReturn, Sequence
 
 from illm.canonical import canonical_json_text
 from illm.capture import CaptureBundle
@@ -76,6 +76,13 @@ def _parser() -> IllmArgumentParser:
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--output", type=Path)
     verify.add_argument("--require-current-source", action="store_true")
+    verify_transport = release_subparsers.add_parser("verify-transport")
+    verify_transport.add_argument("transport", type=Path)
+    verify_transport.add_argument("--manifest-sha256", required=True)
+    verify_transport.add_argument("--max-expanded-bytes", required=True, type=int)
+    verify_transport.add_argument("--max-packed-bytes", required=True, type=int)
+    verify_transport.add_argument("--scratch-parent", required=True, type=Path)
+    verify_transport.add_argument("--require-current-source", action="store_true")
     from illm.api.streaming_cli import add_streaming_commands
 
     add_streaming_commands(subparsers)
@@ -248,21 +255,35 @@ def _generate(args: argparse.Namespace) -> int:
         engine.close()
 
 
-def _release_verify(args: argparse.Namespace) -> int:
-    if args.require_current_source:
+def _verify_release_path(path: Path, require_current_source: bool) -> dict[str, Any]:
+    if require_current_source:
         from illm.release import _artifact_json
 
-        header = _artifact_json(args.manifest)
+        header = _artifact_json(path)
         if type(header.get("schema_version")) is not int or header["schema_version"] not in {1, 2}:
             raise IllmError(ErrorCode.UNSUPPORTED_SCHEMA, "current-source CLI verification requires release schema1 or schema2")
-        result = verify_release_bundle(
-            args.manifest,
+        return verify_release_bundle(
+            path,
             expected_source_identity=reference_source_identity(Path.cwd()),
         )
-    else:
-        result = verify_release_bundle(args.manifest)
+    return verify_release_bundle(path)
+
+
+def _release_verify(args: argparse.Namespace) -> int:
+    result = _verify_release_path(args.manifest, args.require_current_source)
     if args.output:
         write_verified_release_state(result, args.output)
+    print(canonical_json_text(result))
+    return 0
+
+
+def _release_verify_transport(args: argparse.Namespace) -> int:
+    from illm.release_transport import TransportLimits, materialized_transport
+
+    limits = TransportLimits(args.max_expanded_bytes, args.max_packed_bytes)
+    with materialized_transport(args.transport, manifest_sha256=args.manifest_sha256, limits=limits,
+                                scratch_parent=args.scratch_parent) as root:
+        result = _verify_release_path(root / "manifest.json", args.require_current_source)
     print(canonical_json_text(result))
     return 0
 
@@ -290,6 +311,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _generate(args)
         if args.command == "release" and args.release_command == "verify":
             return _release_verify(args)
+        if args.command == "release" and args.release_command == "verify-transport":
+            return _release_verify_transport(args)
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "unsupported command")
     except IllmError as exc:
         print(json.dumps(exc.to_dict(), ensure_ascii=False, sort_keys=True), file=sys.stderr)
