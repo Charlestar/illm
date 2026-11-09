@@ -10,13 +10,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 import uuid
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Mapping, NoReturn, cast
 
-from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
+from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_file, sha256_json
 from illm.capture.streaming import _Playback
 from illm.domain.errors import ErrorCode, IllmError
 from illm.domain.policy_events import POLICY_EVENT_CATALOG, PolicyStreamingEvent
@@ -37,6 +39,8 @@ CHECKSUM_FILE = "checksums.json"
 MANIFEST_FILE = "capture-manifest.json"
 COMPLETE_FILE = "COMPLETE"
 INCOMPLETE_FILE = "INCOMPLETE"
+_ARCHIVE_FILE_LIMITS = {"events.jsonl": 4 * 1024**2, CHECKSUM_FILE: 4096, MANIFEST_FILE: 64 * 1024, COMPLETE_FILE: 65}
+_MAX_ARCHIVE_EVENTS = 2048
 CAPABILITIES = ["R0"]
 POLICY_METADATA_FIELDS = {
     "identity", "sampling_spec", "sampling_spec_digest", "memory_plan",
@@ -151,6 +155,7 @@ def _validated_metadata(
     *, identity: Mapping[str, Any], sampling_spec: Mapping[str, Any],
     memory_plan: Mapping[str, Any], numerical_policy: Mapping[str, Any],
     execution_binding: Mapping[str, Any], observation_profile: str, argument: bool,
+    archived_cuda: bool = False,
 ) -> dict[str, Any]:
     try:
         result = validate_policy_capture_metadata(
@@ -160,6 +165,7 @@ def _validated_metadata(
             numerical_policy=numerical_policy,
             execution_binding=execution_binding,
             observation_profile=observation_profile,
+            archived_cuda=archived_cuda,
         )
     except IllmError:
         raise
@@ -471,6 +477,37 @@ def _read_json(path: Path) -> Any:
                         {"artifact": path.name}) from exc
 
 
+def _read_archive_bytes(path: Path) -> bytes:
+    limit = _ARCHIVE_FILE_LIMITS[path.name]
+    try:
+        before = path.lstat()
+        if _is_linklike(path) or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            _fail("archived policy capture requires unaliased regular files", details={"artifact": path.name})
+        if not 0 < before.st_size <= limit:
+            _fail("archived policy capture file exceeds its size boundary", details={"artifact": path.name})
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(before, opened):
+                _fail("archived policy capture file changed before reading", details={"artifact": path.name})
+            raw = stream.read(limit + 1)
+            after = os.fstat(stream.fileno())
+    except OSError as exc:
+        raise IllmError(ErrorCode.CAPTURE_CORRUPT, "archived policy capture file is unreadable",
+                        {"artifact": path.name}) from exc
+    if (len(raw) != before.st_size or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns
+            or after.st_nlink != 1):
+        _fail("archived policy capture file changed while reading", details={"artifact": path.name})
+    return raw
+
+
+def _decode_archive_json(raw: bytes, name: str) -> Any:
+    try:
+        return _decode_json(raw.decode("utf-8"), artifact=name)
+    except UnicodeError as exc:
+        raise IllmError(ErrorCode.CAPTURE_CORRUPT, "archived policy capture JSON is unreadable", {"artifact": name}) from exc
+
+
 def _assert_session_inventory(root: Path) -> None:
     allowed = {INCOMPLETE_FILE, *FACT_FILES, CHECKSUM_FILE, MANIFEST_FILE}
     try:
@@ -680,6 +717,15 @@ class PolicyStreamingCaptureBundle:
 
     @classmethod
     def open(cls, path: Path) -> PolicyStreamingCaptureBundle:
+        return cls._open(path, archived_cuda=False)
+
+    @classmethod
+    def open_cuda_archive(cls, path: Path) -> PolicyStreamingCaptureBundle:
+        """Read and replay recorded single-device facts entirely offline."""
+        return cls._open(path, archived_cuda=True)
+
+    @classmethod
+    def _open(cls, path: Path, *, archived_cuda: bool) -> PolicyStreamingCaptureBundle:
         root = _plain_absolute(Path(path), argument=False)
         if not root.is_dir() or _is_linklike(root):
             _fail("policy capture root must be an ordinary directory")
@@ -688,7 +734,7 @@ class PolicyStreamingCaptureBundle:
             reasons: list[str] = []
             reported_drop_count: int | None = None
             manifest_path = root / MANIFEST_FILE
-            if manifest_path.is_file() and not _is_linklike(manifest_path):
+            if not archived_cuda and manifest_path.is_file() and not _is_linklike(manifest_path):
                 value = _read_json(manifest_path)
                 if isinstance(value, dict) and isinstance(
                     value.get("non_replayable_reasons"), list
@@ -713,7 +759,7 @@ class PolicyStreamingCaptureBundle:
 
         expected_names = {*FACT_FILES, CHECKSUM_FILE, MANIFEST_FILE, COMPLETE_FILE}
         try:
-            children = list(root.iterdir())
+            children = list(islice(root.iterdir(), len(expected_names) + 1)) if archived_cuda else list(root.iterdir())
         except OSError as exc:
             raise IllmError(ErrorCode.CAPTURE_CORRUPT,
                             "policy capture root is unreadable") from exc
@@ -724,7 +770,9 @@ class PolicyStreamingCaptureBundle:
             if _is_linklike(child) or not child.is_file():
                 _fail("policy capture contains a link or non-file artifact")
 
-        manifest = _read_json(root / MANIFEST_FILE)
+        archive_files = {name: _read_archive_bytes(root / name) for name in _ARCHIVE_FILE_LIMITS} if archived_cuda else None
+        manifest = (_decode_archive_json(archive_files[MANIFEST_FILE], MANIFEST_FILE)
+                    if archive_files is not None else _read_json(root / MANIFEST_FILE))
         if not isinstance(manifest, dict):
             _fail("policy capture manifest must be an object")
         if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 3:
@@ -762,6 +810,7 @@ class PolicyStreamingCaptureBundle:
             execution_binding=manifest["execution_binding"],
             observation_profile=manifest["observation_profile"],
             argument=False,
+            archived_cuda=archived_cuda,
         )
         if any(manifest[field] != normalized[field]
                for field in POLICY_METADATA_FIELDS):
@@ -771,18 +820,26 @@ class PolicyStreamingCaptureBundle:
         if not isinstance(files, dict) or set(files) != {*FACT_FILES, CHECKSUM_FILE}:
             _fail("policy capture manifest file coverage is invalid")
         for name, expected in files.items():
-            if (not isinstance(expected, str) or _DIGEST.fullmatch(expected) is None
-                    or sha256_file(root / name) != expected):
+            if not isinstance(expected, str) or _DIGEST.fullmatch(expected) is None:
+                _fail("policy capture fact checksum mismatch", details={"artifact": name})
+            actual = sha256_bytes(archive_files[name]) if archive_files is not None else sha256_file(root / name)
+            if actual != expected:
                 _fail("policy capture fact checksum mismatch",
                       details={"artifact": name})
-        if _read_json(root / CHECKSUM_FILE) != {
+        checksums = (_decode_archive_json(archive_files[CHECKSUM_FILE], CHECKSUM_FILE)
+                     if archive_files is not None else _read_json(root / CHECKSUM_FILE))
+        if checksums != {
             name: files[name] for name in FACT_FILES
         }:
             _fail("policy capture checksums disagree with manifest")
         try:
-            raw_events = (root / FACT_FILES[0]).read_bytes()
+            raw_events = archive_files[FACT_FILES[0]] if archive_files is not None else (root / FACT_FILES[0]).read_bytes()
             if not raw_events or not raw_events.endswith(b"\n"):
                 _fail("policy capture events JSONL is empty or truncated")
+            if archive_files is not None:
+                event_count = manifest["event_count"]
+                if type(event_count) is not int or not 1 <= event_count <= _MAX_ARCHIVE_EVENTS or raw_events.count(b"\n") != event_count:
+                    _fail("archived policy capture event count exceeds its boundary or differs from manifest")
             text = raw_events.decode("utf-8")
         except IllmError:
             raise
@@ -809,7 +866,8 @@ class PolicyStreamingCaptureBundle:
             _fail("policy capture terminal outcome differs from replayed R0 facts",
                   ErrorCode.REPLAY_DIVERGED)
         try:
-            complete = (root / COMPLETE_FILE).read_text(encoding="ascii")
+            complete = (archive_files[COMPLETE_FILE].decode("ascii") if archive_files is not None
+                        else (root / COMPLETE_FILE).read_text(encoding="ascii"))
         except (OSError, UnicodeError) as exc:
             raise IllmError(ErrorCode.CAPTURE_CORRUPT,
                             "policy capture completion marker is unreadable") from exc

@@ -12,15 +12,16 @@ import re
 from collections.abc import Mapping
 from typing import Any, NoReturn, cast
 
-from illm.canonical import sha256_json
+from illm.canonical import canonical_json_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
-from illm.numerical_policy import NumericalPolicyError, parse_policy
+from illm.numerical_policy import NumericalPolicyError, candidate_policy, parse_policy
 from illm.sampling.reference import SamplingError, SamplingSpec
 
 
 PROTOCOL_SHA256 = "c9fd588a72e0e5b039c43585ef949346db5c98f71aa198172ebd4aaa96e719d5"
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _OBSERVATION_PROFILES = frozenset({"off", "metrics", "request", "ops"})
 _DTYPE_BYTES = {"fp32": 4, "fp16": 2, "bf16": 2}
 _CONTIGUOUS_LAYOUT_ID = "qwen2-contiguous-layer-major-v1"
@@ -181,8 +182,11 @@ def _align_up(value: int, alignment: int = 256) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
-def validate_execution_binding(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate a closed CPU ``ExecutionBindingV1`` without observing this host."""
+def validate_execution_binding(value: Mapping[str, Any], *, archived_cuda: bool = False) -> dict[str, Any]:
+    """Validate supplied execution facts without observing the current host.
+
+    Archived CUDA authorization is the producing run's recorded declaration.
+    """
 
     result = _object(value, name="execution_binding")
     _closed(result, _BINDING_FIELDS, name="execution_binding")
@@ -198,20 +202,29 @@ def validate_execution_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(environment, dict):
         _fail("execution binding environment must be an object", field="execution_binding.environment")
     _closed(environment, _ENVIRONMENT_FIELDS, name="execution_binding.environment")
-    if environment["backend"] != "cpu":
+    if environment["backend"] != ("cuda" if archived_cuda else "cpu"):
         _unsupported("execution binding backend is unsupported", field="execution_binding.environment.backend")
     for name in ("python_version", "platform", "machine", "torch_version"):
         _text(environment[name], field=f"execution_binding.environment.{name}")
-    if environment["cuda_arithmetic"] != "not_applicable":
-        _fail(
-            "CPU execution binding must declare CUDA arithmetic not applicable",
-            field="execution_binding.environment.cuda_arithmetic",
-        )
-    if environment["cuda_execution_authorized"] is not False:
-        _fail(
-            "CPU execution binding cannot authorize CUDA",
-            field="execution_binding.environment.cuda_execution_authorized",
-        )
+    if archived_cuda:
+        # The approved CUDA runtime uses the pinned Linux x86-64 cu126 lock.
+        if (environment["python_version"] != "3.12.3" or environment["machine"] != "x86_64"
+                or not environment["platform"].startswith("Linux-") or environment["torch_version"] != "2.8.0+cu126"):
+            _fail("archived CUDA environment differs from the pinned runtime", field="execution_binding.environment")
+        flags = candidate_policy("bf16").to_dict()["flags"]  # Identical for BF16 and FP16.
+        if canonical_json_bytes(environment["cuda_arithmetic"]) != canonical_json_bytes(flags):
+            _fail("archived CUDA arithmetic differs from the candidate policy",
+                  field="execution_binding.environment.cuda_arithmetic")
+        if environment["cuda_execution_authorized"] is not True:
+            _fail("archived CUDA environment lacks its authorization declaration",
+                  field="execution_binding.environment.cuda_execution_authorized")
+    else:
+        if environment["cuda_arithmetic"] != "not_applicable":
+            _fail("CPU execution binding must declare CUDA arithmetic not applicable",
+                  field="execution_binding.environment.cuda_arithmetic")
+        if environment["cuda_execution_authorized"] is not False:
+            _fail("CPU execution binding cannot authorize CUDA",
+                  field="execution_binding.environment.cuda_execution_authorized")
     _digest(result["environment_digest"], field="execution_binding.environment_digest")
     if result["environment_digest"] != sha256_json(environment):
         _fail("execution binding environment digest mismatch", field="execution_binding.environment_digest")
@@ -220,6 +233,8 @@ def validate_execution_binding(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(toolchain, dict):
         _fail("execution binding toolchain must be an object", field="execution_binding.toolchain")
     binding_kind = toolchain.get("binding")
+    if archived_cuda and binding_kind != "source-bound-manifest":
+        _fail("archived CUDA execution requires a source-bound toolchain", field="execution_binding.toolchain.binding")
     if binding_kind == "unbound-development":
         _closed(toolchain, _UNBOUND_TOOLCHAIN_FIELDS, name="execution_binding.toolchain")
         if toolchain["manifest_digest"] is not None:
@@ -253,7 +268,7 @@ def _parse_registered_policy(value: Any, *, field: str) -> tuple[dict[str, Any],
     return cast(dict[str, Any], policy.to_dict()), policy.digest, policy.storage_dtype, policy.is_candidate
 
 
-def validate_policy_memory_plan(value: Mapping[str, Any]) -> dict[str, Any]:
+def validate_policy_memory_plan(value: Mapping[str, Any], *, archived_cuda: bool = False) -> dict[str, Any]:
     """Validate the exact emitted ``PolicyMemoryPlan`` schema2 mapping."""
 
     result = _object(value, name="memory_plan")
@@ -265,8 +280,10 @@ def validate_policy_memory_plan(value: Mapping[str, Any]) -> dict[str, Any]:
     runtime_dtype = result["runtime_dtype"]
     if type(runtime_dtype) is not str or runtime_dtype not in _DTYPE_BYTES:
         _unsupported("MemoryPlan runtime dtype is unsupported", field="memory_plan.runtime_dtype")
-    if result["device"] != "cpu":
-        _unsupported("policy MemoryPlan only supports the CPU implementation", field="memory_plan.device")
+    if result["device"] != ("cuda:0" if archived_cuda else "cpu"):
+        _unsupported("policy MemoryPlan device is unsupported", field="memory_plan.device")
+    if archived_cuda and runtime_dtype not in {"bf16", "fp16"}:
+        _unsupported("archived CUDA MemoryPlan needs native BF16 or FP16", field="memory_plan.runtime_dtype")
 
     kv_mode = result["kv_mode"]
     if type(kv_mode) is not str or kv_mode not in {"none", "contiguous"}:
@@ -301,6 +318,8 @@ def validate_policy_memory_plan(value: Mapping[str, Any]) -> dict[str, Any]:
     policy_value, policy_digest, storage_dtype, is_candidate = _parse_registered_policy(
         result["numerical_policy"], field="memory_plan.numerical_policy"
     )
+    if archived_cuda and not is_candidate:
+        _unsupported("archived CUDA MemoryPlan needs a candidate policy", field="memory_plan.numerical_policy")
     _digest(result["numerical_policy_digest"], field="memory_plan.numerical_policy_digest")
     if result["numerical_policy_digest"] != policy_digest:
         _fail("MemoryPlan numerical policy digest mismatch", field="memory_plan.numerical_policy_digest")
@@ -348,7 +367,7 @@ def validate_policy_memory_plan(value: Mapping[str, Any]) -> dict[str, Any]:
     if components["required_bytes"] > budget:
         _fail("accepted policy capture MemoryPlan exceeds its fixed budget", field="memory_plan.memory_budget_bytes")
 
-    binding = validate_execution_binding(cast(Mapping[str, Any], result["execution_binding"]))
+    binding = validate_execution_binding(cast(Mapping[str, Any], result["execution_binding"]), archived_cuda=archived_cuda)
     binding_digest = _digest(result["execution_binding_digest"], field="memory_plan.execution_binding_digest")
     if binding_digest != sha256_json(binding):
         _fail("MemoryPlan execution binding digest mismatch", field="memory_plan.execution_binding_digest")
@@ -375,7 +394,7 @@ def _validate_sampling_spec(value: Mapping[str, Any]) -> tuple[dict[str, Any], s
     return normalized, sampling.digest
 
 
-def _validate_identity(value: Mapping[str, Any]) -> dict[str, Any]:
+def _validate_identity(value: Mapping[str, Any], *, archived_cuda: bool) -> dict[str, Any]:
     result = _object(value, name="identity")
     _closed(result, _IDENTITY_FIELDS, name="identity")
     for name in ("engine_version", "git_commit"):
@@ -385,8 +404,10 @@ def _validate_identity(value: Mapping[str, Any]) -> dict[str, Any]:
     _digest(result["toolchain_digest"], field="identity.toolchain_digest")
     if type(result["toolchain_bound"]) is not bool:
         _fail("identity toolchain_bound must be boolean", field="identity.toolchain_bound")
-    if result["device"] != "cpu":
-        _unsupported("policy capture identity only supports CPU", field="identity.device")
+    if result["device"] != ("cuda:0" if archived_cuda else "cpu"):
+        _unsupported("policy capture identity device is unsupported", field="identity.device")
+    if archived_cuda and (result["git_dirty"] or not _COMMIT.fullmatch(result["git_commit"])):
+        _fail("archived CUDA identity requires a clean source commit", field="identity.git_commit")
     if type(result["dtype"]) is not str or result["dtype"] not in _DTYPE_BYTES:
         _unsupported("policy capture identity dtype is unsupported", field="identity.dtype")
     for name in ("model_spec_id", "weights_digest", "load_manifest_digest", "tokenizer_digest"):
@@ -409,16 +430,17 @@ def validate_policy_capture_metadata(
     numerical_policy: Mapping[str, Any],
     execution_binding: Mapping[str, Any],
     observation_profile: str,
+    archived_cuda: bool = False,
 ) -> dict[str, Any]:
     """Normalize and cross-bind all schema3 policy capture metadata facts."""
 
-    normalized_identity = _validate_identity(identity)
+    normalized_identity = _validate_identity(identity, archived_cuda=archived_cuda)
     normalized_sampling, sampling_digest = _validate_sampling_spec(sampling_spec)
-    normalized_plan = validate_policy_memory_plan(memory_plan)
+    normalized_plan = validate_policy_memory_plan(memory_plan, archived_cuda=archived_cuda)
     normalized_policy, policy_digest, _, _ = _parse_registered_policy(
         numerical_policy, field="numerical_policy"
     )
-    normalized_binding = validate_execution_binding(execution_binding)
+    normalized_binding = validate_execution_binding(execution_binding, archived_cuda=archived_cuda)
 
     if type(observation_profile) is not str:
         _fail("observation profile must be a string", field="observation_profile")
