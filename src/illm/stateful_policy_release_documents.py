@@ -103,11 +103,9 @@ def _verify_provenance(path: Path, expected: Mapping[str, str]) -> dict[str, str
     return files
 
 
-def verify_policy_release_documents(
-    documentation_root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str],
-) -> dict[str, Any]:
-    """Check the exact flat document set and return a deterministic docs-only report."""
-    files = _verify_provenance(source_provenance, expected_source_identity)
+def _bound_document_snapshot(
+    documentation_root: Path, files: Mapping[str, str],
+) -> tuple[dict[str, dict[str, str]], bytes]:
     root = plain_path(_fs(Path(os.path.abspath(documentation_root))))
     remaining = set(_DOCUMENT_SOURCES)
     with os.scandir(root) as entries:
@@ -119,6 +117,7 @@ def verify_policy_release_documents(
         _fail("V0.2 documentation is missing roles: " + ", ".join(sorted(remaining)))
 
     documents: dict[str, dict[str, str]] = {}
+    spec = b""
     for name, source_path in sorted(_DOCUMENT_SOURCES.items()):
         path = root / name
         raw = _read_bounded(path, _MAX_DOCUMENT_BYTES)
@@ -134,9 +133,18 @@ def verify_policy_release_documents(
         if "\0" in text or len(text.strip()) < 40:
             _fail(f"V0.2 document is empty or malformed: {name}")
         if name == "spec.md":
-            verify_frozen_v02_policy_spec_bytes(raw)
+            spec = raw
         documents[name] = {"source_path": source_path, "sha256": digest}
+    return documents, spec
 
+
+def verify_policy_release_documents(
+    documentation_root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Check the exact flat document set and return a deterministic docs-only report."""
+    files = _verify_provenance(source_provenance, expected_source_identity)
+    documents, spec = _bound_document_snapshot(documentation_root, files)
+    verify_frozen_v02_policy_spec_bytes(spec)
     report: dict[str, Any] = {
         "schema_version": 1,
         "report_kind": "illm-v02-policy-release-document-preflight-v1",

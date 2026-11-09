@@ -14,12 +14,17 @@ from illm.stateful_release import build_stateful_release_bundle
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["policy-admission"]:
+        from illm.stateful_policy_release_admission import main as policy_admission
+
+        return policy_admission(arguments[1:], default_source_root=Path(__file__).resolve().parents[1])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use policy-admission --help for the policy release preflight.")
     parser.add_argument("--evidence-root", type=Path, action="append", required=True)
     parser.add_argument("--rollback", type=Path, required=True)
     parser.add_argument("--documentation-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     try:
         result = build_stateful_release_bundle(evidence_roots=args.evidence_root, rollback=args.rollback,
                                                documentation_root=args.documentation_root, output=args.output,
