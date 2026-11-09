@@ -56,7 +56,7 @@ def _invalid(message: str) -> NoReturn:
     raise IllmError(ErrorCode.INVALID_ARGUMENT, message)
 
 
-def _read_lines(path: Path) -> list[str]:
+def _read_bytes(path: Path) -> bytes:
     try:
         source = plain_path(path)
         expected = source.lstat()
@@ -75,15 +75,7 @@ def _read_lines(path: Path) -> list[str]:
     except (OSError, ValueError) as exc:
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "V0.2 policy SPEC path is not a readable plain file") from exc
 
-    if len(raw) > _MAX_SPEC_BYTES:
-        _invalid("V0.2 policy SPEC exceeds 512 KiB")
-    try:
-        document = raw.decode("utf-8").replace("\r\n", "\n")
-    except UnicodeDecodeError as exc:
-        raise IllmError(ErrorCode.INVALID_ARGUMENT, "V0.2 policy SPEC requires UTF-8") from exc
-    if "\0" in document or "\r" in document:
-        _invalid("V0.2 policy SPEC contains invalid text")
-    return document.split("\n")
+    return raw
 
 
 def _verify_header(lines: list[str]) -> int:
@@ -180,11 +172,24 @@ def _verify_checklists(lines: Sequence[str]) -> None:
             _invalid(f"V0.2 policy SPEC requires a nonempty pre-gate checklist in {heading.removeprefix('### ')}")
 
 
-def verify_frozen_v02_policy_spec(path: Path) -> None:
-    """Check SPEC v3 pre-gate metadata and checklists without changing evidence."""
-    lines = _read_lines(path)
+def verify_frozen_v02_policy_spec_bytes(raw: bytes) -> None:
+    """Check the pre-gate metadata and checklists in one bounded SPEC snapshot."""
+    if len(raw) > _MAX_SPEC_BYTES:
+        _invalid("V0.2 policy SPEC exceeds 512 KiB")
+    try:
+        document = raw.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as exc:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "V0.2 policy SPEC requires UTF-8") from exc
+    if "\0" in document or "\r" in document:
+        _invalid("V0.2 policy SPEC contains invalid text")
+    lines = document.split("\n")
     end = _verify_header(lines)
     _verify_checklists(lines[end + 1:])
+
+
+def verify_frozen_v02_policy_spec(path: Path) -> None:
+    """Check SPEC v3 pre-gate metadata and checklists without changing evidence."""
+    verify_frozen_v02_policy_spec_bytes(_read_bytes(path))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
