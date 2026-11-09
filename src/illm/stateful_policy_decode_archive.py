@@ -9,20 +9,22 @@ from typing import Any, cast
 
 from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.model.spec import SupportedModelSpec
-from illm.policy_cpu_numerical_contract import plain_path, strict_json
+from illm.policy_cpu_numerical_contract import plain_path, strict_json, tensor_id
 from illm.policy_inputs import REAL_SUITE_DIGEST
-from illm.policy_tensor_evidence import EvidenceError, TensorPack
+from illm.policy_tensor_evidence import EvidenceError, EvidenceTensor, TensorPack
 from illm.reference_qualification import SOURCE_FIELDS, _digest, _fs
 from illm.sampling import SamplingSpec
 from illm.stateful_policy_decode_archive_tapes import DecodeArchiveTapes
 from illm.stateful_policy_decode_evidence import DecodePathEvidence, verify_policy_decode_path, verify_policy_decode_sequence
 from illm.stateful_policy_gate_contract import INPUT_MANIFEST_DIGEST, PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES
+from illm.stateful_policy_op_evidence import verify_policy_op_case
 from illm.stateful_policy_real_golden import _REAL_CAPACITY_TOKENS, _compare_real_sequences, load_policy_real_golden
 from illm.stateful_policy_release_documents import _read_bounded
 
 
 ARCHIVE_KIND = "illm-v02-policy-real-decode-archive-v1"
 REPRODUCTION_ARCHIVE_KIND = "illm-v02-policy-real-decode-reproduction-v1"
+PER_OP_ARCHIVE_KIND = "illm-v02-policy-real-op-archive-v1"
 _MANIFEST_LIMIT = 4 * 1024**2
 _MANIFEST_FIELDS = {
     "schema_version", "report_kind", "protocol_sha256", "input_manifest_digest", "real_suite_digest",
@@ -33,10 +35,10 @@ _CASE_FIELDS = ("case_id", "input_digest", "sampling_spec_digest")
 _ROLES = ("A", "B", "C")
 _PACKS = ("candidate", "native")
 _REPRODUCTION_CASE_ID = "fixed-greedy-00"
-_REPRODUCTION_BINDINGS = (
+_COMPANION_BINDINGS = (
     "protocol_sha256", "runtime_dtype", "model_spec_id", "weight_manifest_digest", "source_identity", "environment_manifest_digest",
 )
-_REPRODUCTION_FIELDS = {"schema_version", "report_kind", "primary_manifest_sha256", "packs", "case", *_REPRODUCTION_BINDINGS}
+_COMPANION_FIELDS = {"schema_version", "report_kind", "primary_manifest_sha256", "packs", *_COMPANION_BINDINGS}
 
 
 def _require(condition: bool, reason: str) -> None:
@@ -91,20 +93,66 @@ def _sequence_claim(replayed: Mapping[str, object]) -> dict[str, object]:
     return {field: replayed[field] for field in ("output_token_ids", "finish_reason")}
 
 
+def _companion_manifest(
+    root: Path, pin: str, primary_root: Path, primary_pin: str, primary: Mapping[str, Any],
+    *, label: str, kind: str, fields: set[str],
+) -> dict[str, Any]:
+    _require(not root.is_relative_to(primary_root) and not primary_root.is_relative_to(root),
+             f"primary and {label} roots must be separate")
+    value = _pinned_manifest(root, pin, fields)
+    _require(type(value["schema_version"]) is int and value["schema_version"] == 1
+             and value["report_kind"] == kind, f"unsupported {label} schema or kind")
+    _require(value["primary_manifest_sha256"] == primary_pin and all(value[key] == primary[key] for key in _COMPANION_BINDINGS),
+             f"{label} primary, dtype, model, source or environment binding differs")
+    return value
+
+
 def _reproduction_manifest(
     root: Path, pin: str, primary_root: Path, primary_pin: str, primary: Mapping[str, Any],
 ) -> dict[str, Any]:
-    _require(not root.is_relative_to(primary_root) and not primary_root.is_relative_to(root),
-             "primary and reproduction roots must be separate")
-    value = _pinned_manifest(root, pin, _REPRODUCTION_FIELDS)
-    _require(type(value["schema_version"]) is int and value["schema_version"] == 1
-             and value["report_kind"] == REPRODUCTION_ARCHIVE_KIND, "unsupported reproduction schema or kind")
-    _require(value["primary_manifest_sha256"] == primary_pin and all(value[key] == primary[key] for key in _REPRODUCTION_BINDINGS),
-             "reproduction primary, dtype, model, source or environment binding differs")
+    value = _companion_manifest(root, pin, primary_root, primary_pin, primary, label="reproduction",
+                                kind=REPRODUCTION_ARCHIVE_KIND, fields={*_COMPANION_FIELDS, "case"})
     case = _closed(value["case"], {*_CASE_FIELDS, "paths", "d_steps"}, "reproduction case")
     _require(case["case_id"] == _REPRODUCTION_CASE_ID, "reproduction must contain fixed-greedy-00")
     _closed(case["paths"], set(_ROLES), "reproduction roles")
     return value
+
+
+class _OpArchive:
+    """Load captured boundaries by role and close the additional pack inventories."""
+
+    def __init__(self, spec: SupportedModelSpec, root: Path, pin: str, pack_pins: Mapping[str, str]) -> None:
+        self._spec = spec
+        self._pin = pin
+        self._pack_pins = dict(pack_pins)
+        self._packs = {name: TensorPack.open_native(root / name, expected_manifest_sha256=pack_pins[name]) for name in _PACKS}
+        self._used: dict[str, set[str]] = {name: set() for name in _PACKS}
+
+    def load(self, role: str, case_id: str, step: int, op: str, position: int | None, shape: tuple[int, ...]) -> EvidenceTensor:
+        _require(role in ("B", "C", "D-native"), "invalid per-op tensor role")
+        name = "native" if role == "D-native" else "candidate"
+        pack = self._packs[name]
+        identifier = tensor_id(role, case_id, step, op, position)
+        record = pack.records.get(identifier)
+        if record is None:
+            raise EvidenceError(f"per-op archive tensor is missing: {identifier}")
+        _require(record["dtype"] == self._spec.runtime_dtype and record["shape"] == shape,
+                 f"per-op tensor shape or storage dtype differs: {identifier}")
+        self._used[name].add(identifier)
+        return pack.tensor(identifier)
+
+    def report(self, cases: list[dict[str, object]]) -> dict[str, object]:
+        for name, pack in self._packs.items():
+            _require(self._used[name] == set(pack.records), f"per-op {name} pack has unreferenced or foreign records")
+        statuses = {case["status"] for case in cases}
+        status = "fail" if "fail" in statuses else "incomplete" if "incomplete" in statuses else "pass"
+        result: dict[str, object] = {
+            "scope": "pinned-real-fixed20-per-op-archive-only", "archive_manifest_sha256": self._pin,
+            "pack_manifest_sha256": self._pack_pins, "cases": cases, "status": status,
+            "hard_failure": any(case["hard_failure"] is True for case in cases), "runtime_provenance_verified": False,
+        }
+        result["verification_digest"] = sha256_json(result)
+        return result
 
 
 def _compare_reproduction(
@@ -164,12 +212,16 @@ def verify_policy_real_decode_archive(
     root: Path, *, manifest_sha256: str, input_path: Path, v01_release_root: Path,
     expected_source_identity: Mapping[str, str] | None = None,
     reproduction_root: Path | None = None, reproduction_manifest_sha256: str | None = None,
+    per_op_root: Path | None = None, per_op_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read every native tensor referenced by an aligned case and derive scoped facts.
 
     The manifest pins bind the supplied archives. A matching reproduction
     proves parity of the captured decode data. Process, device and worker
     provenance require separately checked runtime evidence.
+
+    A per-op companion contains captures for the comparable prefill and first
+    decode inputs. An unaligned first decode is reported as incomplete.
     """
     root = plain_path(_fs(root))
     value, spec = _manifest(root, manifest_sha256, expected_source_identity)
@@ -180,6 +232,13 @@ def verify_policy_real_decode_archive(
         replay_root = plain_path(_fs(reproduction_root))
         replay_manifest = _reproduction_manifest(replay_root, reproduction_manifest_sha256, root, manifest_sha256, value)
         reproduction = (replay_root, reproduction_manifest_sha256, replay_manifest)
+    _require((per_op_root is None) == (per_op_manifest_sha256 is None), "per-op root and manifest byte pin are both required")
+    per_op = None
+    if per_op_root is not None and per_op_manifest_sha256 is not None:
+        op_root = plain_path(_fs(per_op_root))
+        op_manifest = _companion_manifest(op_root, per_op_manifest_sha256, root, manifest_sha256, value,
+                                          label="per-op", kind=PER_OP_ARCHIVE_KIND, fields=_COMPANION_FIELDS)
+        per_op = (op_root, per_op_manifest_sha256, op_manifest["packs"])
     golden = load_policy_real_golden(input_path, v01_release_root)
     expected_cases = golden["cases_by_dtype"][spec.runtime_dtype]["cases"]
     cases = value["cases"]
@@ -194,9 +253,11 @@ def verify_policy_real_decode_archive(
     candidate = TensorPack.open_native(root / "candidate", expected_manifest_sha256=value["packs"]["candidate"])
     native = TensorPack.open_native(root / "native", expected_manifest_sha256=value["packs"]["native"])
     tapes = DecodeArchiveTapes(spec, candidate, native)
+    op_archive = _OpArchive(spec, *per_op) if per_op is not None else None
     sampling = SamplingSpec(actual_seed=7)
     observed: list[Mapping[str, object]] = []
     results: list[dict[str, Any]] = []
+    op_cases: list[dict[str, object]] = []
     for case, expected in zip(checked_cases, expected_cases, strict=True):
         case_id = case["case_id"]
         _require(sampling.digest == expected["sampling_spec_digest"], "approved greedy policy differs")
@@ -233,6 +294,8 @@ def verify_policy_real_decode_archive(
         observed.append({**{key: expected[key] for key in _CASE_FIELDS}, "paths": sequences})
         case_result["output_sequences"] = sequences
         results.append(case_result)
+        if op_archive is not None:
+            op_cases.append(verify_policy_op_case(spec, case_id=case_id, b_path=b, c_path=c, d_steps=d, load=op_archive.load))
 
     tapes.require_complete_inventory()
     sequence = _compare_real_sequences(golden, spec.runtime_dtype, observed)
@@ -250,6 +313,11 @@ def verify_policy_real_decode_archive(
         report = _compare_reproduction(spec, replay_root, replay_pin, replay_manifest, checked_cases[0], (candidate, native))
         result["reproduction"] = report
         if report["hard_failure"]:
+            result.update(status="fail", hard_failure=True)
+    if op_archive is not None:
+        op_report = op_archive.report(op_cases)
+        result["per_op"] = op_report
+        if op_report["hard_failure"] is True:
             result.update(status="fail", hard_failure=True)
     result["verification_digest"] = sha256_json(result)
     return result
