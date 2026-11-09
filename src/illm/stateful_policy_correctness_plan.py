@@ -248,6 +248,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     sequence.add_argument("observed", type=Path)
     sequence.add_argument("--observed-sha256", required=True)
     sequence.add_argument("--runtime-dtype", required=True, choices=tuple(REAL_POLICY_MODEL_AUTHORITIES))
+    archive = subcommands.add_parser("check-raw-decode", help="Replay one pinned fixed-20 native decode archive")
+    archive.add_argument("input_manifest", type=Path)
+    archive.add_argument("v01_release", type=Path)
+    archive.add_argument("archive", type=Path)
+    archive.add_argument("--archive-manifest-sha256", required=True)
+    archive.add_argument("--source-root", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
@@ -263,12 +269,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             result["forecast_digest"] = sha256_json(result)
         elif args.command == "golden":
             result = load_policy_real_golden(args.input_manifest, args.v01_release)
-        else:
+        elif args.command == "check-sequences":
             observed = read_pinned_benchmark_input(args.observed, args.observed_sha256, label="real sequence results")
             _require(isinstance(observed, list), "real sequence results must be an ordered case array")
             result = verify_policy_real_sequences(
                 args.input_manifest, args.v01_release, runtime_dtype=args.runtime_dtype,
                 observed=cast(list[Mapping[str, object]], observed),
+            )
+        else:
+            from illm.stateful_policy_decode_archive import verify_policy_real_decode_archive
+
+            result = verify_policy_real_decode_archive(
+                args.archive, manifest_sha256=args.archive_manifest_sha256, input_path=args.input_manifest,
+                v01_release_root=args.v01_release,
+                expected_source_identity=reference_source_identity(args.source_root) if args.source_root else None,
             )
     except (OSError, ValueError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)
