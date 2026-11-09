@@ -47,6 +47,7 @@ _NATIVE_MAX_RECORDS = 250_000
 _NATIVE_MAX_LINE_BYTES = 1024
 _NATIVE_MAX_RANK = 8
 _READ_CHUNK_BYTES = 1024 * 1024
+_DECODE_CHUNK_BYTES = 256 * 1024
 
 
 class EvidenceError(ValueError):
@@ -268,16 +269,31 @@ def _strict_sha256(value: object, *, label: str) -> str:
     return value
 
 
-def _iter_values(dtype: str, raw: bytes) -> Iterator[float]:
-    item_size = _DTYPE_BYTES[dtype]
-    if len(raw) % item_size:
-        raise EvidenceError("tensor raw bytes are not aligned to dtype")
+def _unpack_values(dtype: str, raw: bytes) -> tuple[float, ...]:
+    count = len(raw) // _DTYPE_BYTES[dtype]
     if dtype == "bf16":
-        for (word,) in struct.iter_unpack("<H", raw):
-            yield float(struct.unpack("<f", struct.pack("<I", word << 16))[0])
-        return
-    for (value,) in struct.iter_unpack("<" + _DTYPE_FORMAT[dtype], raw):
-        yield float(value)
+        # A BF16 word supplies the high 16 bits of an IEEE binary32 word.
+        expanded = bytearray(count * 4)
+        expanded[2::4] = raw[::2]
+        expanded[3::4] = raw[1::2]
+        return struct.unpack(f"<{count}f", expanded)
+    return struct.unpack(f"<{count}{_DTYPE_FORMAT[dtype]}", raw)
+
+
+def _iter_values(dtype: str, raw: bytes) -> Iterator[float]:
+    if len(raw) % _DTYPE_BYTES[dtype]:
+        raise EvidenceError("tensor raw bytes are not aligned to dtype")
+    for offset in range(0, len(raw), _DECODE_CHUNK_BYTES):
+        yield from _unpack_values(dtype, raw[offset : offset + _DECODE_CHUNK_BYTES])
+
+
+def _validate_tensor_storage(dtype: str, shape: tuple[int, ...], raw: bytes) -> None:
+    dtype = _validate_dtype(dtype)
+    dimensions = _validate_shape(shape)
+    if type(shape) is not tuple or dimensions != shape:
+        raise EvidenceError("EvidenceTensor shape must be a tuple of positive integers")
+    if type(raw) is not bytes or len(raw) != _expected_length(dtype, dimensions):
+        raise EvidenceError("EvidenceTensor raw bytes disagree with shape and dtype")
 
 
 def _same_float(left: float, right: float) -> bool:
@@ -299,30 +315,30 @@ class EvidenceTensor:
     raw: bytes
 
     def __post_init__(self) -> None:
-        dtype = _validate_dtype(self.dtype)
-        shape = _validate_shape(self.shape)
-        if type(self.shape) is not tuple or shape != self.shape:
-            raise EvidenceError("EvidenceTensor shape must be a tuple of positive integers")
-        if type(self.raw) is not bytes or len(self.raw) != _expected_length(dtype, shape):
-            raise EvidenceError("EvidenceTensor raw bytes disagree with shape and dtype")
+        _validate_tensor_storage(self.dtype, self.shape, self.raw)
         if _strict_sha256(self.raw_sha256, label="raw_sha256") != _sha256_bytes(self.raw):
             raise EvidenceError("EvidenceTensor raw SHA-256 mismatch")
         if type(self.values) is not tuple or any(type(value) is not float for value in self.values):
             raise EvidenceError("EvidenceTensor values must be a tuple of floats")
-        if len(self.values) != _element_count(shape) or any(
-            not _same_float(expected, actual) for expected, actual in zip(_iter_values(dtype, self.raw), self.values, strict=True)
+        if len(self.values) != _element_count(self.shape) or any(
+            not _same_float(expected, actual)
+            for expected, actual in zip(_iter_values(self.dtype, self.raw), self.values, strict=True)
         ):
             raise EvidenceError("EvidenceTensor values do not decode from raw bytes")
 
 
 def _tensor_from_raw(dtype: str, shape: tuple[int, ...], raw: bytes) -> EvidenceTensor:
-    return EvidenceTensor(
-        dtype=dtype,
-        shape=shape,
-        values=tuple(_iter_values(dtype, raw)),
-        raw_sha256=_sha256_bytes(raw),
-        raw=raw,
-    )
+    _validate_tensor_storage(dtype, shape, raw)
+    values = _unpack_values(dtype, raw) if len(raw) <= _DECODE_CHUNK_BYTES else tuple(_iter_values(dtype, raw))
+    # This factory derives the values and digest itself. The public constructor
+    # independently checks them when they are supplied by a caller.
+    tensor = object.__new__(EvidenceTensor)
+    object.__setattr__(tensor, "dtype", dtype)
+    object.__setattr__(tensor, "shape", shape)
+    object.__setattr__(tensor, "values", values)
+    object.__setattr__(tensor, "raw_sha256", _sha256_bytes(raw))
+    object.__setattr__(tensor, "raw", raw)
+    return tensor
 
 
 @dataclass(frozen=True, slots=True)

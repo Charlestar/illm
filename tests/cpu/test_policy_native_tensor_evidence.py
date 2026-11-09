@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 import os
 import struct
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -114,6 +116,50 @@ def test_native_roundtrip_retains_exact_little_endian_float_bits(
     selected = slice_position(result, "logits", 1)
     assert selected.shape == (1, 4) and selected.dtype == dtype
     assert selected.raw == raw[8:]
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_native_batch_decode_matches_scalar_reference_for_every_word(tmp_path: Path, dtype: str) -> None:
+    # Include a distinct tail after the first 256 KiB of native words.
+    words = tuple(range(1 << 16)) * 2 + (0x8000, 0x7FFF, 0x8001)
+    raw = _raw16(*words)
+    shape = (len(words),)
+    root = tmp_path / "pack"
+    writer = TensorPackWriter(root, schema_version=2)
+    writer.write_tensor("all-words", dtype, shape, raw)
+    writer.finalize()
+
+    decoded = TensorPack.open_native(root, expected_manifest_sha256=_pin(root)).tensor("all-words")
+    if dtype == "bf16":
+        expected = tuple(struct.unpack("<f", struct.pack("<I", word << 16))[0] for word in words)
+    else:
+        expected = tuple(value for (value,) in struct.iter_unpack("<e", raw))
+
+    # Compare Python float bits to retain the scalar decoder's signed-zero and NaN behavior.
+    # The original native bytes retain every input NaN payload regardless of float conversion.
+    float_format = f"<{len(words)}d"
+    assert struct.pack(float_format, *decoded.values) == struct.pack(float_format, *expected)
+    assert decoded.raw == raw and decoded.raw_sha256 == sha256_bytes(raw)
+    assert decoded.dtype == dtype and decoded.shape == shape
+
+
+@pytest.mark.parametrize(("changes", "error"), [
+    ({"dtype": "fp8"}, "dtype"),
+    ({"shape": [3]}, "shape"),
+    ({"shape": (True, 3)}, "shape"),
+    ({"raw": b"\x00"}, "raw bytes"),
+    ({"raw_sha256": "0" * 64}, "SHA-256"),
+    ({"values": [-0.0, math.nan, 1.0]}, "tuple of floats"),
+    ({"values": (-0.0, math.nan, 1)}, "tuple of floats"),
+    ({"values": (-0.0, math.nan)}, "decode from raw bytes"),
+    ({"values": (0.0, math.nan, 1.0)}, "decode from raw bytes"),
+    ({"values": (-0.0, math.inf, 1.0)}, "decode from raw bytes"),
+    ({"values": (-0.0, math.nan, 2.0)}, "decode from raw bytes"),
+])
+def test_native_tensor_constructor_rejects_malformed_external_values(changes: dict[str, Any], error: str) -> None:
+    valid = _tensor16("bf16", 0x8000, 0x7FC1, 0x3F80)
+    with pytest.raises(EvidenceError, match=error):
+        replace(valid, **changes)
 
 
 def test_legacy_default_and_native_entrypoints_are_distinct(tmp_path: Path) -> None:
