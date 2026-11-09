@@ -22,7 +22,7 @@ from illm.policy_cpu_numerical_contract import NumericalEvidenceError, plain_pat
 from illm.reference_qualification import _fs
 from illm.stateful_benchmark import EXPECTED_SUITE_DIGESTS, GROUPS, REAL_MATERIALIZED_INPUT_DIGESTS, REAL_PROFILE_AUTHORITIES
 from illm.stateful_gate_contract import MODEL_PROFILES
-from illm.stateful_policy_gate_contract import PROTOCOL_SHA256
+from illm.stateful_policy_gate_contract import GPU_PILOT_CAP_NS, PROTOCOL_SHA256
 
 
 TUNING_COST_PROBE = "tuning-cost-probe"
@@ -33,7 +33,6 @@ _GROUP_ORDER = ("none-request", "none-off", "contiguous-request", "contiguous-of
 _CASE_IDS = {"tuning": "real-tuning-256x64-v1", "heldout": "real-heldout-256x64-v1"}
 _PROMPT_TOKENS = 256
 _OUTPUT_TOKENS = 64
-_PILOT_CAP_NS = 120 * 1_000_000_000
 _MAX_DURATION_NS = (1 << 63) - 1
 _MAX_INPUT_BYTES = 1024**2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -166,7 +165,7 @@ def check_policy_benchmark_timing(timing: object) -> dict[str, Any]:
         formal_estimate = 2 * max(init_durations) * formal["initialization_count"]
         formal_estimate += sum(group_bounds[(group["runtime_dtype"], group["group_id"])] * len(group["request_slots"])
                                for group in formal["groups"])
-        pilot_overrun = subtotal > _PILOT_CAP_NS
+        pilot_overrun = subtotal > GPU_PILOT_CAP_NS
     return {
         "scope": "benchmark-timing-only", "stage": stage, "request_count": plan["request_count"],
         "initialization_count": plan["initialization_count"], "token_rows": plan["token_rows"],

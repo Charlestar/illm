@@ -22,7 +22,8 @@ from illm.reference_qualification import SOURCE_FIELDS, reference_source_identit
 from illm.stateful_benchmark import REAL_PROFILE_AUTHORITIES
 from illm.stateful_policy_benchmark_plan import read_pinned_benchmark_input
 from illm.stateful_policy_gate_contract import (
-    INPUT_BYTES_SHA256, POLICY_GPU_PROFILE_ID, POLICY_PROFILE_RUNTIME_IDS, PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES,
+    GPU_PILOT_CAP_NS, INPUT_BYTES_SHA256, POLICY_GPU_PROFILE_ID, POLICY_PROFILE_RUNTIME_IDS, PROTOCOL_SHA256,
+    REAL_POLICY_MODEL_AUTHORITIES,
 )
 
 
@@ -30,7 +31,6 @@ TIMING_INPUT_KIND = "illm-v02-policy-correctness-pilot-timing-input-v1"
 _PATH_IDS = ("A", "B", "C", "D-native")
 _PROFILE_HASHES = {row["runtime_dtype"]: row["profile_sha256"] for row in REAL_PROFILE_AUTHORITIES.values()}
 _PILOT_STEPS = 2
-_PILOT_CAP_NS = 120 * 1_000_000_000
 _MAX_DURATION_NS = (1 << 63) - 1
 # Both locked real ModelSpecs have the same vocabulary and EOS ID.
 _VOCAB_SIZE = 151936
@@ -218,7 +218,7 @@ def check_correctness_pilot_timing(
         "paths": summaries, "observed_forward_subtotal_ns": subtotal,
         "conditional_formal_forward_total_ns": sum(path["conditional_formal_forward_ns"] for path in summaries),
         "conditional_teacher_force_forward_ns": sum(path["conditional_teacher_force_ns"] or 0 for path in summaries),
-        "conditional_correctness_total_ns": None, "pilot_subtotal_exceeds_cap": subtotal > _PILOT_CAP_NS,
+        "conditional_correctness_total_ns": None, "pilot_subtotal_exceeds_cap": subtotal > GPU_PILOT_CAP_NS,
         "unestimated_costs": ["per-op-capture", "separate-d-native-trace", "independent-replay-selection-and-overhead",
                               "model-load-and-initialization", "transfer-and-export", "safe-teardown"],
         "gpu_authorized": False,
