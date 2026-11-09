@@ -109,6 +109,7 @@ def _verify_probe(value: object) -> dict[str, Any]:
 
 def verify_policy_gpu_environment(
     root: Path, *, expected_source_identity: Mapping[str, str], expected_toolchain_manifest_digest: str,
+    include_launch_paths: bool = False,
 ) -> dict[str, Any]:
     """Verify portable receipt bytes without accessing the producer host."""
     expected_source = dict(expected_source_identity)
@@ -138,7 +139,7 @@ def verify_policy_gpu_environment(
         toolchain = _verify_toolchain(root, identity, versions, read_bytes=snapshot.__getitem__)
     except (KeyError, TypeError, ValueError) as exc:
         raise NumericalEvidenceError("policy GPU environment: embedded source or lock evidence is malformed") from exc
-    return {
+    result = {
         "source_identity": identity,
         "project_version": provenance["project_version"],
         "toolchain_manifest_digest": toolchain["manifest_digest"],
@@ -147,3 +148,6 @@ def verify_policy_gpu_environment(
         "runtime_profile_id": toolchain["runtime_profile_id"],
         "runtime_probe": probe,
     }
+    if include_launch_paths:
+        result["launch_paths"] = {name: toolchain[name] for name in ("project_root", "python_executable")}
+    return result

@@ -67,6 +67,12 @@ def test_reads_exact_receipt_without_accessing_recorded_host_paths(receipt: tupl
         "environment_id": manifest["environment_id"], "lock_digest": manifest["lock_digest"],
         "runtime_profile_id": "py312-linux-x86_64-cu126", "runtime_probe": manifest["runtime_probe"],
     }
+    with_paths = verify_policy_gpu_environment(
+        root, expected_source_identity=source, expected_toolchain_manifest_digest=manifest["manifest_digest"],
+        include_launch_paths=True,
+    )
+    assert with_paths.pop("launch_paths") == {name: manifest[name] for name in ("project_root", "python_executable")}
+    assert with_paths == report
 
 
 @pytest.mark.parametrize("fault", ["source-pin", "toolchain-pin", "sidecar", "extra-lock", "lock-bytes", "hard-link", "size"])

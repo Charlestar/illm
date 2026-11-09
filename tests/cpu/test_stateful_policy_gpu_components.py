@@ -15,6 +15,7 @@ from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError
 from illm.policy_tensor_evidence import EvidenceError
 from illm.stateful_policy_gate_contract import INPUT_MANIFEST_DIGEST, POLICY_GPU_PROFILE_ID, PROTOCOL_SHA256
+from illm.stateful_policy_gpu_process_archive import PolicyGpuProcessEvidence
 from test_stateful_policy_decode_reproduction import _Primary, compact as compact, primary as primary
 from test_stateful_policy_kv_evidence import tiny as tiny
 from test_stateful_policy_real_golden import _INPUT, _RELEASE
@@ -46,9 +47,10 @@ class _Archive:
         (self.root / "manifest.json").write_bytes(raw)
         return sha256_bytes(raw)
 
-    def verify(self) -> dict[str, Any]:
+    def verify(self, *, process_evidence: PolicyGpuProcessEvidence | None = None) -> dict[str, Any]:
         return components.verify_policy_gpu_components(
             self.root, manifest_sha256=self.pin(), expected_source_identity=_SOURCE, v01_release_root=_RELEASE,
+            process_evidence=process_evidence,
         )
 
     def cli(self, pin: str) -> int:
@@ -112,9 +114,10 @@ def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Archive:
 
     def verify_environment(root: Path, **kwargs: Any) -> dict[str, Any]:
         assert root.samefile(tmp_path / "environment")
+        paths_requested = kwargs.pop("include_launch_paths", False)
         assert kwargs == {"expected_source_identity": _SOURCE, "expected_toolchain_manifest_digest": _TOOLCHAIN}
         calls.append("environment")
-        return environment
+        return {**environment, "launch_paths": {"project_root": "/repo", "python_executable": "/env/bin/python"}} if paths_requested else environment
 
     def verify_benchmark(root: Path, **kwargs: Any) -> dict[str, Any]:
         assert root.samefile(tmp_path / "benchmark")
@@ -145,6 +148,48 @@ def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Archive:
     monkeypatch.setattr(components, "verify_formal_benchmark_archive", verify_benchmark)
     monkeypatch.setattr(components, "verify_policy_real_decode_archive", verify_numerical)
     return _Archive(tmp_path, manifest, environment, benchmark, numerical, calls)
+
+
+def test_worker_outputs_join_individual_verified_pack_pins(
+    archive: _Archive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Siblings are distinct from the fixture's closed component root.
+    root = tmp_path.with_name(tmp_path.name + "-process")
+    ledger = tmp_path.with_name(tmp_path.name + "-ledger.json")
+    receipts = tmp_path.with_name(tmp_path.name + "-receipts")
+    evidence = PolicyGpuProcessEvidence(root, "a" * 64, "b" * 64, ledger, receipts, "c" * 64)
+    by_phase: dict[str, dict[str, str | None]] = {
+        "primary": {"decode": None, "per-op": "per_op", "compatibility": "compatibility"},
+        "reproduction": {"reproduction": "reproduction", "per-op-reproduction": "per_op_reproduction"},
+    }
+    outputs = {}
+    for dtype, report in archive.numerical.items():
+        for phase, scopes in by_phase.items():
+            for name, field in scopes.items():
+                target = report if field is None else report[field]
+                target["pack_manifest_sha256"] = {role: sha256_json([dtype, phase, name, role]) for role in ("native", "candidate")}
+            for role in ("native", "candidate"):
+                outputs[f"{dtype}-{phase}-{role}"] = {name: sha256_json([dtype, phase, name, role]) for name in scopes}
+    facts = {"recorded_process_isolation_consistent": True, "process_independence_verified": False}
+
+    def verify(path: Path, **kwargs: Any) -> dict[str, Any]:
+        assert path.name == root.name
+        assert kwargs == {
+            "manifest_sha256": evidence.manifest_sha256, "expected_source_identity": _SOURCE, "expected_git_commit": _COMMIT,
+            "expected_components_manifest_sha256": archive.pin(), "expected_toolchain_manifest_digest": _TOOLCHAIN,
+            "expected_worker_source_sha256": evidence.worker_source_sha256, "expected_outputs": outputs,
+            "expected_launch_paths": {"project_root": "/repo", "python_executable": "/env/bin/python"},
+            "occupancy_ledger": ledger, "occupancy_receipts": receipts, "expected_ledger_sha256": evidence.ledger_sha256,
+        }
+        archive.calls.append("process")
+        return facts
+
+    monkeypatch.setattr(components, "verify_policy_gpu_process_archive", verify)
+    result = archive.verify(process_evidence=evidence)
+    assert archive.calls == ["environment", "benchmark", "bf16", "fp16", "process"]
+    assert result["process_records"] == facts
+    assert result["process_independence_verified"] is False
+    assert result["hard_gate_result"] == "incomplete" and result["gpu_authorized"] is False
 
 
 def test_component_pass_preserves_advisory_and_grants_no_qualification(archive: _Archive) -> None:

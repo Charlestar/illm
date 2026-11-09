@@ -15,6 +15,7 @@ from illm import stateful_policy_release_admission as admission
 from illm.canonical import sha256_bytes, sha256_json
 from illm.domain.errors import IllmError
 from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER
+from illm.stateful_policy_gpu_process_archive import WORKER_SOURCE_PATH, PolicyGpuProcessEvidence
 from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, SCHEMA_VERSION
 from illm.stateful_policy_rollback import REPORT_KIND as ROLLBACK_KIND, REPORT_SCHEMA_VERSION as ROLLBACK_SCHEMA_VERSION
 from test_stateful_policy_budget_history import _archive, _unknown
@@ -231,6 +232,7 @@ def test_gpu_components_are_read_under_the_current_source_without_admission(
     assert calls == [{
         "manifest_sha256": pin, "expected_source_identity": evidence.metadata["source_identity"],
         "v01_release_root": evidence.inputs["source_root"] / "release" / "v0.1.0",
+        "process_evidence": None,
     }]
     assert ("gpu_component_readback_" + status in result["blockers"]) is (status != "pass")
 
@@ -245,6 +247,49 @@ def test_gpu_components_root_and_pin_are_an_explicit_pair(
     with pytest.raises(ValueError, match="root and external manifest byte pin are both required"):
         admission.evaluate_policy_release_admission(**evidence.inputs, **kwargs)
     assert not evidence.cpu_calls
+
+
+def test_process_records_require_current_worker_source_authority(
+    evidence: _AdmissionFixture, tmp_path: Path,
+) -> None:
+    process_args: dict[str, Any] = {"gpu_process_root": tmp_path / "process", "gpu_process_manifest_sha256": "a" * 64}
+    with pytest.raises(ValueError, match="process records require GPU components"):
+        admission.evaluate_policy_release_admission(**evidence.inputs, **process_args)
+    with pytest.raises(ValueError, match="GPU worker source is absent"):
+        admission.evaluate_policy_release_admission(
+            **evidence.inputs, **process_args, gpu_components_root=tmp_path / "gpu", gpu_components_manifest_sha256="b" * 64,
+        )
+    assert not evidence.cpu_calls
+
+
+def test_admission_binds_process_records_to_source_and_existing_budget_receipts(
+    evidence: _AdmissionFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    components_root = tmp_path / "gpu"
+    process_root = tmp_path / "process"
+    worker_sha = "e" * 64
+    evidence.metadata["project_files"][WORKER_SOURCE_PATH] = worker_sha
+    records = {"verification_digest": "d" * 64, "recorded_process_isolation_consistent": True,
+               "worker_count": 8, "occupancy": {"remaining_ns": None, "gpu_authorized": False}}
+
+    def verify(root: Path, **kwargs: Any) -> dict[str, Any]:
+        assert root.name == components_root.name
+        assert kwargs["process_evidence"] == PolicyGpuProcessEvidence(
+            process_root, "a" * 64, worker_sha, evidence.inputs["occupancy_ledger"],
+            evidence.inputs["occupancy_receipts"], evidence.inputs["expected_ledger_sha256"],
+        )
+        return {"scope": "gpu-release-components-only", "verification_digest": "b" * 64,
+                "components_result": "pass", "hard_gate_result": "incomplete", "sequence_compatibility": "pass",
+                "legacy_elementwise_compatibility": "fail", "benchmark_report_digests": {}, "remaining_gpu_gates": [],
+                "process_records": records}
+
+    monkeypatch.setattr(admission, "verify_policy_gpu_components", verify)
+    result = admission.evaluate_policy_release_admission(
+        **evidence.inputs, gpu_components_root=components_root, gpu_components_manifest_sha256="c" * 64,
+        gpu_process_root=process_root, gpu_process_manifest_sha256="a" * 64,
+    )
+    _assert_no_go(result)
+    assert result["gpu_components"]["process_records"] == records
 
 
 def _builder() -> ModuleType:

@@ -18,6 +18,8 @@ from illm.stateful_policy_benchmark_archive import verify_formal_benchmark_archi
 from illm.stateful_policy_decode_archive import verify_policy_real_decode_archive
 from illm.stateful_policy_gate_contract import INPUT_BYTES_SHA256, INPUT_MANIFEST_DIGEST, POLICY_GPU_PROFILE_ID, PROTOCOL_SHA256
 from illm.stateful_policy_gpu_environment import verify_policy_gpu_environment
+from illm.stateful_policy_gpu_process_archive import PolicyGpuProcessEvidence, verify_policy_gpu_process_archive
+from illm.stateful_policy_gpu_process_records import WORKER_SLOTS
 from illm.stateful_policy_release_documents import _read_bounded
 from illm.stateful_release import BENCHMARKS
 
@@ -68,8 +70,25 @@ def _hard_status(report: Mapping[str, Any]) -> str:
     return status
 
 
+def _worker_outputs(numerical: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, str]]:
+    outputs: dict[str, dict[str, str]] = {}
+    for dtype, phase, role in WORKER_SLOTS:
+        report = numerical[dtype]
+        packs = {
+            "decode": report["pack_manifest_sha256"],
+            "per-op": report["per_op"]["pack_manifest_sha256"],
+            "compatibility": report["compatibility"]["pack_manifest_sha256"],
+        } if phase == "primary" else {
+            "reproduction": report["reproduction"]["pack_manifest_sha256"],
+            "per-op-reproduction": report["per_op_reproduction"]["pack_manifest_sha256"],
+        }
+        outputs[f"{dtype}-{phase}-{role}"] = {name: pins[role] for name, pins in packs.items()}
+    return outputs
+
+
 def verify_policy_gpu_components(
     root: Path, *, manifest_sha256: str, expected_source_identity: Mapping[str, str], v01_release_root: Path,
+    process_evidence: PolicyGpuProcessEvidence | None = None,
 ) -> dict[str, Any]:
     """Verify the component bytes and joins without launching a worker or granting qualification."""
     expected_source = dict(expected_source_identity)
@@ -102,7 +121,9 @@ def verify_policy_gpu_components(
              "input bytes differ from the human-approved snapshot")
     environment = verify_policy_gpu_environment(
         root / "environment", expected_source_identity=expected_source, expected_toolchain_manifest_digest=toolchain_pin,
+        include_launch_paths=process_evidence is not None,
     )
+    launch_paths = environment.pop("launch_paths", None)
     benchmark = verify_formal_benchmark_archive(
         root / "benchmark", manifest_sha256=benchmark_pin, expected_source_identity=expected_source,
         expected_toolchain_manifest_digest=toolchain_pin, expected_environment=environment, expected_git_commit=commit,
@@ -145,6 +166,21 @@ def verify_policy_gpu_components(
         "runtime_provenance_verified": False, "process_independence_verified": False,
         "gpu_authorized": False, "gpu_qualification_granted": False, "global_qualification_granted": False,
     }
+    if process_evidence is not None:
+        process_root = plain_path(_fs(process_evidence.root))
+        _require(not process_root.is_relative_to(root) and not root.is_relative_to(process_root),
+                 "process and component archive roots must be separate")
+        if launch_paths is None:
+            raise NumericalEvidenceError("policy GPU components: verified launch paths are required for worker records")
+        result["process_records"] = verify_policy_gpu_process_archive(
+            process_root, manifest_sha256=process_evidence.manifest_sha256,
+            expected_source_identity=expected_source, expected_git_commit=commit,
+            expected_components_manifest_sha256=manifest_sha256, expected_toolchain_manifest_digest=toolchain_pin,
+            expected_worker_source_sha256=process_evidence.worker_source_sha256,
+            expected_launch_paths=launch_paths, expected_outputs=_worker_outputs(numerical),
+            occupancy_ledger=process_evidence.occupancy_ledger, occupancy_receipts=process_evidence.occupancy_receipts,
+            expected_ledger_sha256=process_evidence.ledger_sha256,
+        )
     result["verification_digest"] = sha256_json(result)
     return result
 
