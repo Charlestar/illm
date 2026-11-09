@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from illm.kv_cache import KVLayoutSpec
-from illm.kv_cache.layout import DTYPE_BYTES
+from illm.kv_cache.layout import DTYPE_BYTES, KVLayoutSpec
 from illm.model.loader import LoadedModel
-from illm.model.spec import ModelError, digest
+from illm.model.spec import ModelError, SupportedModelSpec, digest
 
 
 def _align_up(value: int, alignment: int = 256) -> int:
@@ -125,20 +125,65 @@ def build_memory_plan(
 
     spec = loaded.spec
     manifest = loaded.weight_manifest
+    _validate_plan_inputs(spec, kv_mode, capacity, memory_budget_bytes, loaded.max_context_tokens, telemetry_bytes)
+    loaded_device = str(loaded.reference.canonical_weight("model.embed_tokens.weight").device)
+    return _build_plan(spec, manifest, kv_mode, capacity, memory_budget_bytes,
+                       device=loaded_device if device is None else device,
+                       telemetry_bytes=telemetry_bytes, expected_device=loaded_device)
+
+
+def build_memory_plan_from_metadata(
+    spec: SupportedModelSpec,
+    weight_manifest: Mapping[str, Any],
+    kv_mode: str,
+    capacity: int,
+    memory_budget_bytes: int,
+    *,
+    max_context_tokens: int,
+    device: str,
+    telemetry_bytes: int = 1024 * 1024,
+) -> MemoryPlan:
+    """Build the same static plan from a spec and finalized weight metadata."""
+
+    if type(max_context_tokens) is not int or max_context_tokens < 1:
+        raise ModelError("INVALID_ARGUMENT", "max context tokens must be a positive integer", field="max_context_tokens")
+    _validate_plan_inputs(spec, kv_mode, capacity, memory_budget_bytes, max_context_tokens, telemetry_bytes)
+    return _build_plan(spec, weight_manifest, kv_mode, capacity, memory_budget_bytes,
+                       device=device, telemetry_bytes=telemetry_bytes)
+
+
+def _validate_plan_inputs(
+    spec: SupportedModelSpec,
+    kv_mode: str,
+    capacity: int,
+    memory_budget_bytes: int,
+    max_context_tokens: int,
+    telemetry_bytes: int,
+) -> None:
     if kv_mode not in {"none", "contiguous"}:
         raise ModelError("INVALID_ARGUMENT", "kv_mode must be none or contiguous", field="kv_mode")
-    if type(capacity) is not int or not 1 <= capacity <= min(loaded.max_context_tokens, spec.max_position_embeddings):
+    if type(capacity) is not int or not 1 <= capacity <= min(max_context_tokens, spec.max_position_embeddings):
         raise ModelError("INVALID_ARGUMENT", "MemoryPlan capacity is outside model context contract", field="capacity")
     if type(memory_budget_bytes) is not int or memory_budget_bytes < 1:
         raise ModelError("INVALID_ARGUMENT", "memory budget must be a positive integer", field="memory_budget_bytes")
     if type(telemetry_bytes) is not int or telemetry_bytes < 0:
         raise ModelError("INVALID_ARGUMENT", "telemetry bytes must be a nonnegative integer", field="telemetry_bytes")
-    loaded_device = str(loaded.reference.canonical_weight("model.embed_tokens.weight").device)
-    if device is None:
-        device = loaded_device
+
+
+def _build_plan(
+    spec: SupportedModelSpec,
+    manifest: Mapping[str, Any],
+    kv_mode: str,
+    capacity: int,
+    memory_budget_bytes: int,
+    *,
+    device: str,
+    telemetry_bytes: int,
+    expected_device: str | None = None,
+) -> MemoryPlan:
     if not isinstance(device, str) or not device:
         raise ModelError("INVALID_ARGUMENT", "device binding must be a nonempty string", field="device")
-    if device != loaded_device:
+    if expected_device is not None and device != expected_device:
         raise ModelError("INVALID_ARGUMENT", "MemoryPlan device differs from loaded model device", field="device")
     weights_digest = manifest.get("weights_digest")
     manifest_digest = manifest.get("manifest_digest")

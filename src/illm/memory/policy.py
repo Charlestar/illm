@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 from pathlib import Path
+from typing import Any
 
-from illm.memory.plan import MemoryPlan, build_memory_plan
+from illm.kv_cache.layout import DTYPE_BYTES
+from illm.memory.plan import MemoryPlan, _align_up, build_memory_plan
 from illm.model.loader import LoadedModel
-from illm.model.spec import ModelError, digest
+from illm.model.spec import ModelError, SupportedModelSpec, digest
 from illm.numerical_policy import NumericalExecutionPolicyV1
 from illm.policy_binding import ExecutionBindingV1, build_execution_binding
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyMemoryCosts:
+    """Policy-specific byte estimates derived from a static base plan."""
+
+    sidecar_bytes: int
+    prefix_scratch_bytes: int
+    headroom_bytes: int
+    required_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +81,29 @@ class PolicyMemoryPlan:
         return digest(self.to_dict())
 
 
+def policy_memory_costs(base: MemoryPlan, spec: SupportedModelSpec,
+                        policy: NumericalExecutionPolicyV1) -> PolicyMemoryCosts:
+    """Estimate policy memory from static model geometry and plan bytes."""
+
+    policy.validate_kv_mode(base.kv_mode)
+    if base.model_spec_id != spec.spec_id:
+        raise ModelError("INVALID_ARGUMENT", "policy MemoryPlan model spec differs")
+    if policy.storage_dtype != base.runtime_dtype or base.runtime_dtype != spec.runtime_dtype:
+        raise ModelError("INVALID_ARGUMENT", "policy MemoryPlan dtype differs")
+
+    sidecars = prefix = 0
+    if policy.is_candidate:
+        source_dtype_bytes = DTYPE_BYTES[spec.runtime_dtype]
+        capacity = base.capacity_tokens
+        # The implementation mirrors each unique canonical storage, including FP32.
+        sidecars = base.weights_bytes // source_dtype_bytes * 4
+        prefix = _align_up(2 * capacity * spec.num_kv_heads * spec.head_dim * (source_dtype_bytes + 4)
+                           + spec.num_attention_heads * capacity * 8)
+    subtotal = base.required_bytes - base.headroom_bytes + sidecars + prefix
+    headroom = _align_up((subtotal + 9) // 10)
+    return PolicyMemoryCosts(sidecars, prefix, headroom, subtotal + headroom)
+
+
 def build_policy_memory_plan(loaded: LoadedModel, policy: NumericalExecutionPolicyV1,
                              kv_mode: str, capacity: int, memory_budget_bytes: int, *,
                              telemetry_bytes: int = 1024 * 1024,
@@ -77,15 +111,7 @@ def build_policy_memory_plan(loaded: LoadedModel, policy: NumericalExecutionPoli
     """Budget unique mirrors and canonical prefix copies before executor creation."""
     policy.validate_kv_mode(kv_mode)
     base = build_memory_plan(loaded, kv_mode, capacity, memory_budget_bytes, telemetry_bytes=telemetry_bytes)
-    source_dtype_bytes = {"fp32": 4, "fp16": 2, "bf16": 2}[loaded.spec.runtime_dtype]
-    # The frozen implementation creates one FP32 mirror for every canonical
-    # storage, including FP32 fixtures. Tied aliases are absent from storages.
-    sidecars = base.weights_bytes // source_dtype_bytes * 4 if policy.is_candidate else 0
-    spec = loaded.spec
-    prefix = (2 * capacity * spec.num_kv_heads * spec.head_dim * (source_dtype_bytes + 4)
-              + spec.num_attention_heads * capacity * 8) if policy.is_candidate else 0
-    prefix = (prefix + 255) // 256 * 256
-    subtotal = base.required_bytes - base.headroom_bytes + sidecars + prefix
-    headroom = ((subtotal + 9) // 10 + 255) // 256 * 256
     binding = build_execution_binding(project_root or Path.cwd())
-    return PolicyMemoryPlan(base, policy, sidecars, prefix, headroom, subtotal + headroom, binding)
+    costs = policy_memory_costs(base, loaded.spec, policy)
+    return PolicyMemoryPlan(base, policy, costs.sidecar_bytes, costs.prefix_scratch_bytes,
+                            costs.headroom_bytes, costs.required_bytes, binding)
