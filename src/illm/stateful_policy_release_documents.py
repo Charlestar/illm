@@ -45,13 +45,13 @@ def _fail(message: str, code: ErrorCode = ErrorCode.INVALID_ARGUMENT) -> NoRetur
     raise IllmError(code, message)
 
 
-def _read_bounded(path: Path, maximum: int) -> bytes:
+def _read_bounded(path: Path, maximum: int, *, label: str = "V0.2 documentation input") -> bytes:
     source = plain_path(_fs(Path(os.path.abspath(path))))
     expected = source.lstat()
     if not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1:
-        _fail(f"V0.2 documentation input must be an ordinary, unaliased file: {source.name}")
+        _fail(f"{label} must be an ordinary, unaliased file: {source.name}")
     if expected.st_size > maximum:
-        _fail(f"V0.2 documentation input exceeds its byte limit: {source.name}")
+        _fail(f"{label} exceeds its byte limit: {source.name}")
     flags = (
         os.O_RDONLY | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -59,14 +59,14 @@ def _read_bounded(path: Path, maximum: int) -> bytes:
     with os.fdopen(os.open(source, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(expected, opened):
-            _fail(f"V0.2 documentation input changed while opening: {source.name}")
+            _fail(f"{label} changed while opening: {source.name}")
         raw = stream.read(maximum + 1)
         after = os.fstat(stream.fileno())
     if len(raw) > maximum:
-        _fail(f"V0.2 documentation input exceeds its byte limit: {source.name}")
+        _fail(f"{label} exceeds its byte limit: {source.name}")
     if (after.st_nlink != 1 or after.st_size != expected.st_size or after.st_mtime_ns != expected.st_mtime_ns
             or len(raw) != after.st_size):
-        _fail(f"V0.2 documentation input changed while reading: {source.name}")
+        _fail(f"{label} changed while reading: {source.name}")
     return raw
 
 

@@ -53,6 +53,11 @@ LEGACY_POLICY_DIGESTS = (
     ("fp32", "a1cc7a0e346d39907488e2f0fb15441f2a9eda56a33794a8dcd2568e1a772e4d"),
 )
 # Canonical ModelSpec and load-manifest digests pinned by protocol §3.2.
+V01_REAL_PROFILE_EVIDENCE_DIGEST = "7ec8f1bdfe38f6f5b1777ab348ce04ec04a770d5faa2e692a17f4986ea7d5f5c"
+REAL_GOLDEN_REPORT_DIGESTS = {
+    "bf16": "7c85183eb06a112b926ff551e5c5f7969fcc6b32aed70894fc9199103cc386eb",
+    "fp16": "80cc177652b38b72f1d3dadb22c50aee7d77dd2d801d12c4973c51bee87fc59c",
+}
 REAL_POLICY_MODEL_AUTHORITIES = {
     "bf16": (
         "5a7536aa81d022f97f0444b8dc62db0a01ee728210b53d0dd8c01d825a8fef2d",

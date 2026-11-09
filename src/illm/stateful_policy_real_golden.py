@@ -14,15 +14,12 @@ from illm.policy_cpu_numerical_contract import NumericalEvidenceError, strict_js
 from illm.policy_inputs import APPROVED_INPUT_BYTES_SHA256, parse_policy_inputs_json
 from illm.sampling import SamplingSpec
 from illm.stateful_policy_decode_evidence import DecodePathEvidence, verify_policy_decode_path
-from illm.stateful_policy_gate_contract import PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES
+from illm.stateful_policy_gate_contract import (
+    PROTOCOL_SHA256, REAL_GOLDEN_REPORT_DIGESTS, REAL_POLICY_MODEL_AUTHORITIES, V01_REAL_PROFILE_EVIDENCE_DIGEST,
+)
 from illm.stateful_policy_release_documents import _read_bounded
 
 
-_V01_GPU_EVIDENCE_DIGEST = "7ec8f1bdfe38f6f5b1777ab348ce04ec04a770d5faa2e692a17f4986ea7d5f5c"
-_GOLDEN_REPORTS = {
-    "bf16": (0, "7c85183eb06a112b926ff551e5c5f7969fcc6b32aed70894fc9199103cc386eb"),
-    "fp16": (1, "80cc177652b38b72f1d3dadb22c50aee7d77dd2d801d12c4973c51bee87fc59c"),
-}
 _TOKENIZER_ASSET_SHA256 = "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
 _ROLES = ("A", "B", "C")
 _CASE_FIELDS = ("case_id", "input_digest", "sampling_spec_digest")
@@ -57,12 +54,13 @@ def load_policy_real_golden(input_path: Path, v01_release_root: Path) -> dict[st
     inputs = parse_policy_inputs_json(raw_inputs)
     real, _ = cast(list[dict[str, Any]], inputs.to_dict()["suites"])
     evidence = (v01_release_root / "qualification/profiles/real-model-single-gpu-v1/evidence"
-                / _V01_GPU_EVIDENCE_DIGEST / "validation")
+                / V01_REAL_PROFILE_EVIDENCE_DIGEST / "validation")
     tokenizer = {"schema_version": 1, "kind": "hf-tokenizers-json", "revision": real["tokenizer_revision"],
                  "template_version": "raw-text-no-chat-v1", "default_add_bos": False,
                  "empty_input_policy": "bos_if_empty", "vocab_size": _VOCAB_SIZE}
     cases_by_dtype: dict[str, Any] = {}
-    for dtype, (index, pin) in _GOLDEN_REPORTS.items():
+    for index, dtype in enumerate(("bf16", "fp16")):
+        pin = REAL_GOLDEN_REPORT_DIGESTS[dtype]
         directory = evidence / f"model-{index}"
         raw = _read_bounded(directory / "validation-report.json", 4 * 1024**2)
         report = strict_json(raw, label=f"V0.1 {dtype} validation report")
@@ -102,7 +100,7 @@ def load_policy_real_golden(input_path: Path, v01_release_root: Path) -> dict[st
 
     result: dict[str, Any] = {
         "schema_version": 1, "scope": "real-fixed20-golden-authority-only", "protocol_sha256": PROTOCOL_SHA256,
-        "v01_gpu_evidence_digest": _V01_GPU_EVIDENCE_DIGEST, "input_bytes_sha256": APPROVED_INPUT_BYTES_SHA256,
+        "v01_gpu_evidence_digest": V01_REAL_PROFILE_EVIDENCE_DIGEST, "input_bytes_sha256": APPROVED_INPUT_BYTES_SHA256,
         "input_manifest_digest": inputs.manifest_digest, "real_suite_digest": real["suite_digest"],
         "model_revision": real["model_revision"], "tokenizer_asset_sha256": _TOKENIZER_ASSET_SHA256,
         "cases_by_dtype": cases_by_dtype, "gpu_authorized": False,
@@ -115,7 +113,7 @@ def verify_policy_real_sequences(
     input_path: Path, v01_release_root: Path, *, runtime_dtype: str, observed: Sequence[Mapping[str, object]],
 ) -> dict[str, Any]:
     """Compare supplied A/B/C sequence results. Raw replay and provenance are separate gates."""
-    _require(isinstance(runtime_dtype, str) and runtime_dtype in _GOLDEN_REPORTS, "runtime dtype must be BF16 or FP16")
+    _require(isinstance(runtime_dtype, str) and runtime_dtype in REAL_GOLDEN_REPORT_DIGESTS, "runtime dtype must be BF16 or FP16")
     golden = load_policy_real_golden(input_path, v01_release_root)
     return _compare_real_sequences(golden, runtime_dtype, observed)
 

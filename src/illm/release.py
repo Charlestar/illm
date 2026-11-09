@@ -198,7 +198,7 @@ def verify_release_manifest(path: Path) -> dict[str, Any]:
     return result
 
 
-def _artifact_json(path: Path) -> dict[str, Any]:
+def _artifact_json(path: Path, *, raw: bytes | None = None) -> dict[str, Any]:
     def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, item in pairs:
@@ -208,12 +208,23 @@ def _artifact_json(path: Path) -> dict[str, Any]:
         return result
 
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
-    except (OSError, ValueError) as exc:
+        text = path.read_text(encoding="utf-8") if raw is None else raw.decode("utf-8")
+        value = json.loads(text, object_pairs_hook=unique_pairs)
+    except (OSError, ValueError, RecursionError) as exc:
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "release artifact is unreadable", {"file": path.name}) from exc
     if not isinstance(value, dict):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "release artifact must be an object", {"file": path.name})
     return value
+
+
+def _release_manifest_header(path: Path) -> tuple[dict[str, Any], bytes]:
+    from illm.stateful_policy_release_documents import _read_bounded
+
+    try:
+        raw = _read_bounded(path, 64 * 1024**2, label="release manifest")
+    except (OSError, ValueError) as exc:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "release manifest is not a readable plain file") from exc
+    return _artifact_json(path, raw=raw), raw
 
 
 def _inventory_files(root: Path) -> dict[str, Path]:
@@ -325,7 +336,15 @@ def verify_release_bundle(
 
     if path.is_symlink() or path.parent.is_symlink():
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "release root cannot be a symlink")
-    header = _artifact_json(path)
+    header, raw = _release_manifest_header(path)
+    if type(header.get("schema_version")) is int and header["schema_version"] == 3:
+        from illm.stateful_policy_release_manifest import parse_policy_release_manifest_bytes
+
+        manifest = parse_policy_release_manifest_bytes(raw, expected_source_identity=expected_source_identity)
+        if path.name != "manifest.json":
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "policy release requires manifest.json")
+        raise IllmError(ErrorCode.CAPTURE_INCOMPLETE, "schema3 bundle verification requires the policy GPU profile reader",
+                        {"manifest_digest": manifest["manifest_digest"], "bundle_verified": False})
     if type(header.get("schema_version")) is int and header["schema_version"] == 2:
         from illm.stateful_release import verify_stateful_release_bundle
 

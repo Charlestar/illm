@@ -76,6 +76,9 @@ def _parser() -> IllmArgumentParser:
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--output", type=Path)
     verify.add_argument("--require-current-source", action="store_true")
+    inspect_policy = release_subparsers.add_parser("inspect-policy", help="Inspect schema3 manifest references")
+    inspect_policy.add_argument("manifest", type=Path)
+    inspect_policy.add_argument("--require-current-source", action="store_true")
     verify_transport = release_subparsers.add_parser("verify-transport")
     verify_transport.add_argument("transport", type=Path)
     verify_transport.add_argument("--manifest-sha256", required=True)
@@ -257,11 +260,11 @@ def _generate(args: argparse.Namespace) -> int:
 
 def _verify_release_path(path: Path, require_current_source: bool) -> dict[str, Any]:
     if require_current_source:
-        from illm.release import _artifact_json
+        from illm.release import _release_manifest_header
 
-        header = _artifact_json(path)
-        if type(header.get("schema_version")) is not int or header["schema_version"] not in {1, 2}:
-            raise IllmError(ErrorCode.UNSUPPORTED_SCHEMA, "current-source CLI verification requires release schema1 or schema2")
+        header, _ = _release_manifest_header(path)
+        if type(header.get("schema_version")) is not int or header["schema_version"] not in {1, 2, 3}:
+            raise IllmError(ErrorCode.UNSUPPORTED_SCHEMA, "current-source CLI verification requires release schema1, schema2 or schema3")
         return verify_release_bundle(
             path,
             expected_source_identity=reference_source_identity(Path.cwd()),
@@ -273,6 +276,15 @@ def _release_verify(args: argparse.Namespace) -> int:
     result = _verify_release_path(args.manifest, args.require_current_source)
     if args.output:
         write_verified_release_state(result, args.output)
+    print(canonical_json_text(result))
+    return 0
+
+
+def _release_inspect_policy(args: argparse.Namespace) -> int:
+    from illm.stateful_policy_release_manifest import inspect_policy_release_manifest
+
+    expected = reference_source_identity(Path.cwd()) if args.require_current_source else None
+    result = inspect_policy_release_manifest(args.manifest, expected_source_identity=expected)
     print(canonical_json_text(result))
     return 0
 
@@ -311,6 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _generate(args)
         if args.command == "release" and args.release_command == "verify":
             return _release_verify(args)
+        if args.command == "release" and args.release_command == "inspect-policy":
+            return _release_inspect_policy(args)
         if args.command == "release" and args.release_command == "verify-transport":
             return _release_verify_transport(args)
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "unsupported command")
