@@ -280,3 +280,23 @@ def test_lazy_logits_loader_rechecks_pinned_payload_on_read(tiny: SupportedModel
         stream.write(bytes([original[0] ^ 1]))
     with pytest.raises(EvidenceError):
         b.steps[0].load_logits()
+
+
+@pytest.mark.parametrize("forged_field", [None, "output_token_id", "state_before", "state_after"])
+def test_teacher_forced_metadata_excludes_candidate_tokens_and_sampler_state(
+    tiny: SupportedModelSpec, archive: _Archive, forged_field: str | None,
+) -> None:
+    tapes = DecodeArchiveTapes(tiny, archive.candidate, archive.native)
+    original = archive.metadata["C"]["steps"]
+    steps = [{key: value for key, value in row.items() if key not in {"output_token_id", "state_before", "state_after"}}
+             for row in original]
+    outputs = tuple(archive.metadata["A"]["output_token_ids"])
+    if forged_field is not None:
+        steps[0][forged_field] = original[0][forged_field]
+        with pytest.raises(EvidenceError, match="teacher-forced step fields"):
+            tapes.forced_steps(_CASE_ID, "C", steps, outputs)
+        return
+    forced = tapes.forced_steps(_CASE_ID, "C", steps, outputs)
+    assert tuple(step.kv.output_token_id for step in forced) == outputs
+    assert forced[1].kv.context_token_ids == (*_PROMPT, outputs[0])
+    assert forced[1].load_logits().raw == archive.operands[tensor_id("C", _CASE_ID, 1, "full_logits", None)].raw

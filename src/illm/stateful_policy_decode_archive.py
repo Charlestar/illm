@@ -17,7 +17,7 @@ from illm.sampling import SamplingSpec
 from illm.stateful_policy_decode_archive_tapes import DecodeArchiveTapes
 from illm.stateful_policy_decode_evidence import DecodePathEvidence, verify_policy_decode_path, verify_policy_decode_sequence
 from illm.stateful_policy_gate_contract import INPUT_MANIFEST_DIGEST, PROTOCOL_SHA256, REAL_POLICY_MODEL_AUTHORITIES
-from illm.stateful_policy_op_evidence import verify_policy_op_case
+from illm.stateful_policy_op_evidence import verify_policy_compatibility_case, verify_policy_op_case
 from illm.stateful_policy_real_golden import _REAL_CAPACITY_TOKENS, _compare_real_sequences, load_policy_real_golden
 from illm.stateful_policy_release_documents import _read_bounded
 
@@ -25,6 +25,7 @@ from illm.stateful_policy_release_documents import _read_bounded
 ARCHIVE_KIND = "illm-v02-policy-real-decode-archive-v1"
 REPRODUCTION_ARCHIVE_KIND = "illm-v02-policy-real-decode-reproduction-v1"
 PER_OP_ARCHIVE_KIND = "illm-v02-policy-real-op-archive-v1"
+COMPATIBILITY_ARCHIVE_KIND = "illm-v02-policy-real-compatibility-archive-v1"
 _MANIFEST_LIMIT = 4 * 1024**2
 _MANIFEST_FIELDS = {
     "schema_version", "report_kind", "protocol_sha256", "input_manifest_digest", "real_suite_digest",
@@ -213,6 +214,7 @@ def verify_policy_real_decode_archive(
     expected_source_identity: Mapping[str, str] | None = None,
     reproduction_root: Path | None = None, reproduction_manifest_sha256: str | None = None,
     per_op_root: Path | None = None, per_op_manifest_sha256: str | None = None,
+    compatibility_root: Path | None = None, compatibility_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read every native tensor referenced by an aligned case and derive scoped facts.
 
@@ -222,6 +224,8 @@ def verify_policy_real_decode_archive(
 
     A per-op companion contains captures for the comparable prefill and first
     decode inputs. An unaligned first decode is reported as incomplete.
+    A compatibility companion compares on A's independently replayed history
+    and retains finite tolerance misses on a separate report-only axis.
     """
     root = plain_path(_fs(root))
     value, spec = _manifest(root, manifest_sha256, expected_source_identity)
@@ -239,6 +243,16 @@ def verify_policy_real_decode_archive(
         op_manifest = _companion_manifest(op_root, per_op_manifest_sha256, root, manifest_sha256, value,
                                           label="per-op", kind=PER_OP_ARCHIVE_KIND, fields=_COMPANION_FIELDS)
         per_op = (op_root, per_op_manifest_sha256, op_manifest["packs"])
+    _require((compatibility_root is None) == (compatibility_manifest_sha256 is None),
+             "compatibility root and manifest byte pin are both required")
+    compatibility = None
+    if compatibility_root is not None and compatibility_manifest_sha256 is not None:
+        compat_root = plain_path(_fs(compatibility_root))
+        compat_manifest = _companion_manifest(
+            compat_root, compatibility_manifest_sha256, root, manifest_sha256, value, label="compatibility",
+            kind=COMPATIBILITY_ARCHIVE_KIND, fields={*_COMPANION_FIELDS, "cases"},
+        )
+        compatibility = (compat_root, compatibility_manifest_sha256, compat_manifest)
     golden = load_policy_real_golden(input_path, v01_release_root)
     expected_cases = golden["cases_by_dtype"][spec.runtime_dtype]["cases"]
     cases = value["cases"]
@@ -249,16 +263,33 @@ def verify_policy_real_decode_archive(
         _require(all(case[key] == expected[key] for key in _CASE_FIELDS), "case order or input/sampling identity differs")
         _closed(case["paths"], set(_ROLES), "decode roles")
         checked_cases.append(case)
+    forced_cases = []
+    if compatibility is not None:
+        compat_cases = compatibility[2]["cases"]
+        _require(isinstance(compat_cases, list) and len(compat_cases) == len(checked_cases),
+                 "compatibility requires exact fixed-20 case coverage")
+        for item, primary in zip(compat_cases, checked_cases, strict=True):
+            compat_case = _closed(item, {*_CASE_FIELDS, "paths"}, "compatibility case")
+            _require(all(compat_case[key] == primary[key] for key in _CASE_FIELDS),
+                     "compatibility case order or input/sampling identity differs")
+            forced_cases.append(_closed(compat_case["paths"], {"B", "C"}, "teacher-forced paths"))
 
     candidate = TensorPack.open_native(root / "candidate", expected_manifest_sha256=value["packs"]["candidate"])
     native = TensorPack.open_native(root / "native", expected_manifest_sha256=value["packs"]["native"])
     tapes = DecodeArchiveTapes(spec, candidate, native)
     op_archive = _OpArchive(spec, *per_op) if per_op is not None else None
+    forced_tapes = None
+    if compatibility is not None:
+        compat_root, _, compat_manifest = compatibility
+        forced_candidate = TensorPack.open_native(compat_root / "candidate", expected_manifest_sha256=compat_manifest["packs"]["candidate"])
+        forced_native = TensorPack.open_native(compat_root / "native", expected_manifest_sha256=compat_manifest["packs"]["native"])
+        forced_tapes = DecodeArchiveTapes(spec, forced_candidate, forced_native)
     sampling = SamplingSpec(actual_seed=7)
     observed: list[Mapping[str, object]] = []
     results: list[dict[str, Any]] = []
     op_cases: list[dict[str, object]] = []
-    for case, expected in zip(checked_cases, expected_cases, strict=True):
+    compatibility_cases: list[dict[str, object]] = []
+    for index, (case, expected) in enumerate(zip(checked_cases, expected_cases, strict=True)):
         case_id = case["case_id"]
         _require(sampling.digest == expected["sampling_spec_digest"], "approved greedy policy differs")
         paths = {role: tapes.decode_path(case_id, role, case["paths"][role]) for role in _ROLES}
@@ -296,6 +327,15 @@ def verify_policy_real_decode_archive(
         results.append(case_result)
         if op_archive is not None:
             op_cases.append(verify_policy_op_case(spec, case_id=case_id, b_path=b, c_path=c, d_steps=d, load=op_archive.load))
+        if forced_tapes is not None:
+            a_outputs = tuple(cast(list[int], a["output_token_ids"]))
+            forced = forced_cases[index]
+            compatibility_cases.append(verify_policy_compatibility_case(
+                spec, case_id=case_id, a_path=paths["A"],
+                b_steps=forced_tapes.forced_steps(case_id, "B", forced["B"], a_outputs),
+                c_steps=forced_tapes.forced_steps(case_id, "C", forced["C"], a_outputs),
+                load=forced_tapes.forced_operation,
+            ))
 
     tapes.require_complete_inventory()
     sequence = _compare_real_sequences(golden, spec.runtime_dtype, observed)
@@ -318,6 +358,20 @@ def verify_policy_real_decode_archive(
         op_report = op_archive.report(op_cases)
         result["per_op"] = op_report
         if op_report["hard_failure"] is True:
+            result.update(status="fail", hard_failure=True)
+    if compatibility is not None and forced_tapes is not None:
+        forced_tapes.require_complete_inventory()
+        _, compat_pin, compat_manifest = compatibility
+        status = "fail" if any(case["status"] == "fail" for case in compatibility_cases) else "pass"
+        hard = any(case["hard_failure"] is True for case in compatibility_cases)
+        compat_report = {
+            "scope": "pinned-real-fixed20-a-history-compatibility-only", "archive_manifest_sha256": compat_pin,
+            "pack_manifest_sha256": compat_manifest["packs"], "status": status, "legacy_elementwise_compatibility": status,
+            "hard_failure": hard, "runtime_provenance_verified": False, "cases": compatibility_cases,
+        }
+        compat_report["verification_digest"] = sha256_json(compat_report)
+        result["compatibility"] = compat_report
+        if hard:
             result.update(status="fail", hard_failure=True)
     result["verification_digest"] = sha256_json(result)
     return result

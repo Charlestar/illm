@@ -13,6 +13,7 @@ from illm.policy_cpu_numerical_contract import tensor_id
 from illm.policy_tensor_evidence import EvidenceError, EvidenceTensor, TensorPack
 from illm.stateful_policy_decode_evidence import DecodePathEvidence, DecodeStepEvidence, NativeOracleLogitsStep
 from illm.stateful_policy_kv_evidence import KVLayerEvidence, KVStepEvidence
+from illm.stateful_policy_op_evidence import TeacherForcedStep
 
 
 _MAX_STEPS = 8
@@ -25,6 +26,7 @@ _DECODE_STEP_FIELDS = _ORACLE_STEP_FIELDS | {
     "query_tokens", "kv_before", "kv_after", "fence_complete", "policy_digest", "output_token_id",
     "state_before", "state_after", "kv_captured",
 }
+_FORCED_STEP_FIELDS = _DECODE_STEP_FIELDS - {"output_token_id", "state_before", "state_after"}
 _STATE_FIELDS = frozenset({
     "request_id", "sampling_spec_digest", "next_output_position", "rng_draws_consumed", "committed_draw_addresses",
 })
@@ -150,6 +152,23 @@ class DecodeArchiveTapes:
             raise EvidenceError("decode archive tensor IDs are referenced by multiple tapes")
         existing.update(claimed)
 
+    def _geometry(self, raw: dict[str, object], index: int, role: str, output: int) -> tuple[KVStepEvidence, bool]:
+        context, positions = self._step_inputs(raw, index)
+        query = _integer(raw["query_tokens"], len(context), "query token count", minimum=1)
+        fence, captured = raw["fence_complete"], raw["kv_captured"]
+        if (fence is not None and type(fence) is not bool) or type(captured) is not bool:
+            raise EvidenceError("decode archive fence or KV capture flag has an invalid type")
+        if captured and role == "A":
+            raise EvidenceError("A cannot supply candidate KV capture layers")
+        step = KVStepEvidence(
+            step_index=index, context_token_ids=context, output_token_id=output,
+            query_tokens=query, kv_before=_integer(raw["kv_before"], len(context), "KV prefix length"),
+            kv_after=_integer(raw["kv_after"], len(context), "KV committed length"),
+            fence_complete=fence, policy_digest=_digest(raw["policy_digest"], "policy digest"),
+            query_positions=positions,
+        )
+        return step, captured
+
     def decode_path(self, case_id: str, role: str, value: object) -> DecodePathEvidence:
         """Read one A, B or C tape, without decoding its full logits yet."""
         _check_case_id(case_id)
@@ -166,28 +185,48 @@ class DecodeArchiveTapes:
         steps = []
         for index, value in enumerate(_list(path["steps"], _MAX_STEPS, "decode steps")):
             raw = _object(value, _DECODE_STEP_FIELDS, "decode step")
-            context, positions = self._step_inputs(raw, index)
-            query = _integer(raw["query_tokens"], len(context), "query token count", minimum=1)
-            fence, captured = raw["fence_complete"], raw["kv_captured"]
-            if (fence is not None and type(fence) is not bool) or type(captured) is not bool:
-                raise EvidenceError("decode archive fence or KV capture flag has an invalid type")
-            if captured and role == "A":
-                raise EvidenceError("A cannot supply candidate KV capture layers")
-            step = KVStepEvidence(
-                step_index=index, context_token_ids=context,
-                output_token_id=_integer(raw["output_token_id"], self._spec.vocab_size - 1, "output token ID"),
-                query_tokens=query, kv_before=_integer(raw["kv_before"], len(context), "KV prefix length"),
-                kv_after=_integer(raw["kv_after"], len(context), "KV committed length"),
-                fence_complete=fence, policy_digest=_digest(raw["policy_digest"], "policy digest"),
-                query_positions=positions,
-            )
+            output = _integer(raw["output_token_id"], self._spec.vocab_size - 1, "output token ID")
+            step, captured = self._geometry(raw, index, role, output)
             before, after = _state(raw["state_before"]), _state(raw["state_after"])
-            logits = self._loader(pack, claimed, tensor_id(role, case_id, index, op, None), (1, query, self._spec.vocab_size))
+            logits = self._loader(pack, claimed, tensor_id(role, case_id, index, op, None),
+                                  (1, step.query_tokens, self._spec.vocab_size))
             if captured:
                 step = replace(step, layers=self._layers(case_id, role, step, claimed))
             steps.append(DecodeStepEvidence(step, logits, before, after))
         self._commit_ids(existing, claimed)
         return DecodePathEvidence(tuple(steps), outputs, finish)
+
+    def forced_steps(self, case_id: str, role: str, value: object, a_outputs: tuple[int, ...]) -> tuple[TeacherForcedStep, ...]:
+        """Bind B/C to a separate forced tape, using only A's verified outputs as controls."""
+        _check_case_id(case_id)
+        if role not in ("B", "C"):
+            raise EvidenceError("teacher-forced decode archive role must be B or C")
+        rows = _list(value, _MAX_STEPS, "teacher-forced steps")
+        if len(rows) != len(a_outputs):
+            raise EvidenceError("teacher-forced steps must cover the complete A history")
+        claimed: set[str] = set()
+        steps = []
+        for index, (item, output) in enumerate(zip(rows, a_outputs, strict=True)):
+            raw = _object(item, _FORCED_STEP_FIELDS, "teacher-forced step")
+            step, captured = self._geometry(raw, index, role, output)
+            if captured is not (index < 2):
+                raise EvidenceError("teacher-forced KV capture is required exactly at prefill and first decode")
+            logits = self._loader(self._candidate, claimed, tensor_id(role, case_id, index, "full_logits", None),
+                                  (1, step.query_tokens, self._spec.vocab_size))
+            if captured:
+                step = replace(step, layers=self._layers(case_id, role, step, claimed))
+            steps.append(TeacherForcedStep(step, logits))
+        self._commit_ids(self._candidate_ids, claimed)
+        return tuple(steps)
+
+    def forced_operation(
+        self, role: str, case_id: str, step: int, op: str, position: int | None, shape: tuple[int, ...],
+    ) -> EvidenceTensor:
+        """Claim one additional operator record from the same forced archive."""
+        if role not in ("A", "B", "C"):
+            raise EvidenceError("invalid teacher-forced operation role")
+        pack, claimed = (self._native, self._native_ids) if role == "A" else (self._candidate, self._candidate_ids)
+        return self._loader(pack, claimed, tensor_id(role, case_id, step, op, position), shape)()
 
     def native_steps(self, case_id: str, value: object) -> tuple[NativeOracleLogitsStep, ...]:
         """Bind distinct ordinary and adapter tensor IDs to the D-native tape."""
