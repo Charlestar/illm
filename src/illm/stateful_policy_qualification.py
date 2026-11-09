@@ -105,6 +105,7 @@ REQUIRED_EXECUTED_REGRESSIONS = CRITICAL_TESTS | frozenset({
     "test_proof_reader_import_is_stdlib_only_in_isolated_python",
     "test_actual_quality_main_native_wire_matches_the_quality_specific_reader",
     "test_real_quality_producer_wire_survives_full_portable_component",
+    "test_policy_profile_writer_materializes_nested_metadata_for_real_reader",
 })
 
 
@@ -458,10 +459,21 @@ def verify_policy_stateful_profile_evidence(
     return profile, index
 
 
-def _copy_file(source: Path, destination: Path) -> None:
-    source, destination = plain_path(source), plain_path(destination)
-    _require(source.is_file(), "copy source is not an ordinary file")
+def _prepare_destination(destination: Path) -> Path:
+    destination = plain_path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    return destination
+
+
+def _write_profile_json(destination: Path, value: Any) -> None:
+    # Generated files need the same directory preparation as copied files.
+    write_json_exclusive(_prepare_destination(destination), value)
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    source = plain_path(source)
+    _require(source.is_file(), "copy source is not an ordinary file")
+    destination = _prepare_destination(destination)
     with source.open("rb") as reader, destination.open("xb") as writer:
         shutil.copyfileobj(reader, writer, length=1024 * 1024)
 
@@ -498,11 +510,11 @@ def create_policy_stateful_profile_evidence(
     scratch = gate / "policy-cpu-pytest-scratch"
     _require(plain_path(scratch).is_dir(), "declared retained pytest scratch is missing or aliased")
     output.mkdir(parents=True, exist_ok=False)
-    write_json_exclusive(output / "INCOMPLETE", {"reason": "policy_cpu_profile_sealing"})
+    _write_profile_json(output / "INCOMPLETE", {"reason": "policy_cpu_profile_sealing"})
     try:
         for name in ("toolchain.json", "toolchain.sha256", "policy-attempt.json"):
             _copy_file(gate / name, output / name)
-        write_json_exclusive(output / "source-provenance.json", provenance)
+        _write_profile_json(output / "source-provenance.json", provenance)
         for name in BASE_LOCKS:
             _copy_file(project / name, output / "locks" / name)
         _copy_file(project / "pyproject.toml", output / "locks/pyproject.toml")
@@ -514,9 +526,10 @@ def create_policy_stateful_profile_evidence(
             ("scripts/check_policy_capture_portable.py", "provenance/check_policy_capture_portable.py"),
         ):
             _copy_file(project / source, output / destination)
-        write_json_exclusive(output / "policy/registry.json", policy_registry_snapshot())
-        write_json_exclusive(output / "metrics/metric-registry-v1.json", metric_registry())
-        write_json_exclusive(output / "metrics/metric-registry-conformance.json", registry_conformance(metric_registry()))
+        _write_profile_json(output / "policy/registry.json", policy_registry_snapshot())
+        metrics = metric_registry()
+        _write_profile_json(output / "metrics/metric-registry-v1.json", metrics)
+        _write_profile_json(output / "metrics/metric-registry-conformance.json", registry_conformance(metrics))
         _copy_file(gate / "gate-report.json", output / "gate/gate-report.json")
         _copy_file(gate / "execution.json", output / "gate/execution.json")
         _copy_tree(gate / "logs", output / "gate/logs")
@@ -528,18 +541,18 @@ def create_policy_stateful_profile_evidence(
                  "live source or finalized environment changed during profile sealing")
         profile = _profile(profile_id, verified, identity, components, binding, cpu_results,
                            _evidence_digest(profile_id, identity, components, files))
-        write_json_exclusive(output / "profile-result.json", profile)
-        write_json_exclusive(output / "evidence-index.json", _index(profile, verified, files))
+        _write_profile_json(output / "profile-result.json", profile)
+        _write_profile_json(output / "evidence-index.json", _index(profile, verified, files))
         # This is our newly created in-progress marker, not historical evidence.
         (output / "INCOMPLETE").unlink()
         with (output / "COMPLETE").open("xb") as marker:
             marker.write((profile["profile_digest"] + "\n").encode("ascii"))
-        write_json_exclusive(output / "SHA256SUMS.json", _file_map(output))
+        _write_profile_json(output / "SHA256SUMS.json", _file_map(output))
         verify_policy_stateful_profile_evidence(output, expected_source_identity=expected_source_identity)
         return profile
     except BaseException:
         if not (output / "INCOMPLETE").exists():
-            write_json_exclusive(output / "INCOMPLETE", {"reason": "policy_cpu_profile_sealing_failed"})
+            _write_profile_json(output / "INCOMPLETE", {"reason": "policy_cpu_profile_sealing_failed"})
         raise
 
 

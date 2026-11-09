@@ -14,7 +14,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, cast
+from typing import Any, Callable, Mapping
 
 import pytest
 
@@ -352,11 +352,9 @@ def test_environment_probe_really_reads_the_wrapper_manifest_without_an_invented
     assert type(result["stateful_engine_present"]) is bool
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="actual FIFO is POSIX-only")
-def test_public_reader_preflights_fifo_before_opening_the_json_entry_point(tmp_path: Path) -> None:
-    (tmp_path / "COMPLETE").write_text("ordinary marker\n", encoding="ascii")
-    make_fifo = cast(Callable[[Path], None], getattr(os, "mkfifo"))
-    make_fifo(tmp_path / "rollback-report.json")
+def test_public_reader_preflights_fifo_before_opening_the_json_entry_point(make_real_fifo: Callable[[str], Path]) -> None:
+    root = make_real_fifo("rollback-report.json").parent
+    (root / "COMPLETE").write_text("ordinary marker\n", encoding="ascii")
     # An isolated subprocess timeout is a backstop: the actual FIFO must be
     # rejected before any JSON open, not merely represented by a mock path.
     code = ("import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
@@ -364,8 +362,8 @@ def test_public_reader_preflights_fifo_before_opening_the_json_entry_point(tmp_p
             "\ntry: verify_stateful_rollback(Path(sys.argv[2]))"
             "\nexcept IllmError as exc: print(exc.message);sys.exit(0)"
             "\nraise SystemExit('FIFO unexpectedly accepted')")
-    process = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(ROOT / "src"), str(tmp_path)],
-                             cwd=tmp_path, capture_output=True, text=True, check=False, timeout=30)
+    process = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(ROOT / "src"), str(root)],
+                             cwd=root, capture_output=True, text=True, check=False, timeout=30)
     assert process.returncode == 0, process.stderr
     assert "nonregular artifact" in process.stdout
 

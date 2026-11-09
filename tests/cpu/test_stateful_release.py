@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable
 
 import pytest
 
@@ -232,10 +231,8 @@ def test_release_bounds_reject_nonregular_entries_even_when_not_in_file_inventor
         release._bounded(tmp_path)
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="actual FIFO safety is a POSIX profile check")
-def test_public_reader_rejects_actual_fifo_before_hashing_or_opening_it(tmp_path: Path) -> None:
-    make_fifo = cast(Callable[[Path], None], getattr(os, "mkfifo"))
-    make_fifo(tmp_path / "unhashed-fifo")
-    (tmp_path / "COMPLETE").write_text("not-a-real-bundle\n", encoding="ascii")
+def test_public_reader_rejects_actual_fifo_before_hashing_or_opening_it(make_real_fifo: Callable[[str], Path]) -> None:
+    root = make_real_fifo("unhashed-fifo").parent
+    (root / "COMPLETE").write_text("not-a-real-bundle\n", encoding="ascii")
     with pytest.raises(IllmError, match="nonregular"):
-        release.verify_stateful_release_bundle(tmp_path / "manifest.json")
+        release.verify_stateful_release_bundle(root / "manifest.json")

@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any, Mapping, cast
 
 import pytest
@@ -24,6 +25,7 @@ from illm.capture.streaming import StreamingCaptureBundle
 from illm.domain.errors import IllmError
 from illm.engine.contracts import GenerationRequest as OldRequest
 from illm.numerical_policy import candidate_policy, legacy_policy
+import illm.policy_binding as policy_binding
 from illm.policy_capture_contract import PROTOCOL_SHA256
 from illm.reference_qualification import BASE_LOCKS, _source_provenance
 from illm.reference_release import _state as old_bundle_state
@@ -70,7 +72,8 @@ def _current_toolchain(primary: Path, provenance: Mapping[str, Any]) -> dict[str
         (primary / "toolchain.json").read_text(encoding="utf-8")
     ))
     source = provenance["source_identity"]
-    environment_root = Path(sys.executable).resolve().parent.parent
+    python = Path(sys.executable).resolve()
+    environment_root = python.parent.parent
     toolchain.update({
         "project_root": str(ROOT.resolve()),
         "project_root_digest": source["project_root_digest"],
@@ -82,11 +85,8 @@ def _current_toolchain(primary: Path, provenance: Mapping[str, Any]) -> dict[str
         "environment_id": "synthetic-current-runtime-not-formal",
         "profile": "synthetic-policy-rollback",
         "environment_root": str(environment_root),
-        "python_executable": str(Path(sys.executable).resolve()),
-        "python_version": platform.python_version(),
-        "os": platform.system(),
-        "arch": platform.machine(),
-        "entrypoints": {"illm": str(environment_root / "Scripts/illm.exe")},
+        "python_executable": str(python),
+        "entrypoints": {"illm": str(python.parent / ("illm.exe" if toolchain["os"] == "Windows" else "illm"))},
     })
     toolchain["installed_packages"]["illm"] = __version__
     toolchain.pop("manifest_digest", None)
@@ -100,13 +100,14 @@ def _old_toolchain(primary: Path, output: Path) -> dict[str, Any]:
     ))
     checkout = output / "local-only/v01"
     environment = checkout / ".illm/envs/rb01-policy"
+    windows = toolchain["os"] == "Windows"
     toolchain.update({
         "project_root": str(checkout),
         "environment_id": "synthetic-old-runtime-not-executed",
         "profile": "rb01-policy",
         "environment_root": str(environment),
-        "python_executable": str(environment / "Scripts/python.exe"),
-        "entrypoints": {"illm": str(environment / "Scripts/illm.exe")},
+        "python_executable": str(environment / ("Scripts/python.exe" if windows else "bin/python")),
+        "entrypoints": {"illm": str(environment / ("Scripts/illm.exe" if windows else "bin/illm"))},
     })
     toolchain.pop("manifest_digest", None)
     toolchain["manifest_digest"] = sha256_json(toolchain)
@@ -135,7 +136,10 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from illm.toy import run_toy_scheduler
 
     root = tmp_path_factory.mktemp("explicitly-synthetic-policy-rollback")
-    primary = next((ROOT / "release/v0.1.0/qualification/profiles/tiny-reference-cpu-v1/evidence").iterdir())
+    # Keep OS, architecture, Python patch and wheel closure together in the
+    # archived pinned runtime; do not rewrite a Windows lock as Linux evidence.
+    profile = "clean-room-release-v1" if platform.system() == "Linux" else "tiny-reference-cpu-v1"
+    primary = next((ROOT / "release/v0.1.0/qualification/profiles" / profile / "evidence").iterdir())
     provenance = _source_provenance(ROOT)
     current = _current_toolchain(primary, provenance)
     old = _old_toolchain(primary, root)
@@ -145,17 +149,21 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     _write(root / "old-source/toolchain.json", old)
     (root / "current-toolchain.sha256").write_text(current["manifest_digest"] + "\n", encoding="ascii")
 
-    saved = {name: os.environ.get(name) for name in (
-        "ILLM_TOOLCHAIN_MANIFEST", "ILLM_ENVIRONMENT_ID", "ILLM_LOCK_DIGEST",
-    )}
-    os.environ.update({
-        "ILLM_TOOLCHAIN_MANIFEST": str(root / "new-source/toolchain.json"),
-        "ILLM_ENVIRONMENT_ID": current["environment_id"],
-        "ILLM_LOCK_DIGEST": current["lock_digest"],
-    })
     captures = root / "captures"
     captures.mkdir()
-    try:
+    with pytest.MonkeyPatch.context() as synthetic_environment:
+        synthetic_environment.setenv("ILLM_TOOLCHAIN_MANIFEST", str(root / "new-source/toolchain.json"))
+        synthetic_environment.setenv("ILLM_ENVIRONMENT_ID", current["environment_id"])
+        synthetic_environment.setenv("ILLM_LOCK_DIGEST", current["lock_digest"])
+        # For a non-release host patch (e.g. Windows CI) only the synthetic
+        # capture producer describes the archived patch. The verifier remains
+        # strict and unpatched; this fixture cannot claim release status.
+        if current["python_version"] != platform.python_version():
+            synthetic_environment.setattr(policy_binding, "platform", SimpleNamespace(
+                python_version=lambda: current["python_version"],
+                platform=platform.platform,
+                machine=platform.machine,
+            ))
         candidate = producer._run_one_policy(output=captures / "candidate-c", candidate=True)
         legacy = producer._run_one_policy(output=captures / "legacy-a", candidate=False)
         schema2_engine = Engine(model="fixture:tiny-decoder", device="cpu", kv_mode="contiguous",
@@ -184,13 +192,6 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
             )).to_dict()
         finally:
             old_engine.close()
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-
     candidate_capture = PolicyStreamingCaptureBundle.open(captures / "candidate-c")
     legacy_capture = PolicyStreamingCaptureBundle.open(captures / "legacy-a")
     schema2_capture = StreamingCaptureBundle.open(captures / "historical-schema2")

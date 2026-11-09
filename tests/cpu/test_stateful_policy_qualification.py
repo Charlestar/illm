@@ -17,14 +17,19 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from illm import stateful_policy_qualification as policy_qualification
+from illm import stateful_policy_cpu_component as cpu_component
 from illm import stateful_qualification as legacy_qualification
 from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
+from illm.metrics import metric_registry, registry_conformance
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError
 from illm.stateful_policy_gate_contract import (
+    APPROVAL_PATH,
+    INPUT_PATH,
     POLICY_GPU_DEFERRED_REASON,
     POLICY_GPU_PROFILE_ID,
     POLICY_PROFILE_RUNTIME_IDS,
+    PROTOCOL_PATH,
     REQUIRED_RESULT_AXES,
     policy_phase_commands,
     policy_phase_parameters,
@@ -248,6 +253,64 @@ def _resign_gate(root: Path, report: dict[str, Any]) -> None:
     })
 
 
+def test_policy_profile_writer_materializes_nested_metadata_for_real_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the real writer/reader seam, without making unit data qualify."""
+    gate, output = tmp_path / "gate", tmp_path / "profile"
+    _, toolchain, identity = _synthetic_gate(gate)
+    _write(gate / "INCOMPLETE", {"reason": "gate_in_progress", "profile_id": PROFILE_ID})
+    _write(gate / "toolchain.json", toolchain)
+    _write_bytes(gate / "toolchain.sha256", (str(toolchain["manifest_digest"]) + "\n").encode("ascii"))
+    _write(gate / "policy-attempt.json", {"unit_only": True})
+    for directory in (
+        "policy-inputs", "policy-cpu", "policy-verified", "raw-numerical",
+        "demo-b", "demo-c", "exercise", "portable", "learning", "policy-cpu-pytest-scratch",
+    ):
+        _write(gate / directory / "nested/unit-only.json", {"component": directory})
+    gate_before = policy_qualification._file_map(gate)
+    provenance = {"project_files": {
+        name: sha256_bytes((ROOT / name).read_bytes())
+        for name in (PROTOCOL_PATH, APPROVAL_PATH, INPUT_PATH, "docs/specs/versions/v0.2-stateful-streaming.md")
+    }}
+    # The fixture has no finalized live environment. The real writer, closed
+    # inventory, copied static facts and gate transcript reader still run.
+    monkeypatch.setattr(policy_qualification, "_assert_live_environment", lambda *_args: provenance)
+    monkeypatch.setattr(policy_qualification, "_verify_v02_source", lambda *_args: (identity, {}))
+    monkeypatch.setattr(policy_qualification, "_verify_toolchain", lambda *_args: toolchain)
+
+    class ReachedComponentReader(Exception):
+        pass
+
+    def stop_at_component(root: Path, *, expected_toolchain: dict[str, Any], gate_relative: str) -> None:
+        assert root == output
+        assert expected_toolchain == toolchain
+        assert gate_relative == "out/unit-policy-transcript-not-evidence"
+        raise ReachedComponentReader
+
+    monkeypatch.setattr(cpu_component, "verify_policy_cpu_development_component", stop_at_component)
+    assert not output.exists()
+    with pytest.raises(ReachedComponentReader):
+        policy_qualification.create_policy_stateful_profile_evidence(
+            profile_id=PROFILE_ID, gate_root=gate, output=output, expected_source_identity=identity,
+        )
+    metrics = metric_registry()
+    assert (output / "metrics/metric-registry-v1.json").read_bytes() == canonical_json_bytes(metrics) + b"\n"
+    assert (output / "metrics/metric-registry-conformance.json").read_bytes() == (
+        canonical_json_bytes(registry_conformance(metrics)) + b"\n"
+    )
+    assert (output / "INCOMPLETE").is_file() and not (output / "COMPLETE").exists()
+    assert not (output / "policy-cpu-pytest-scratch").exists()
+    assert (output / "exercise/nested/unit-only.json").read_bytes() == (gate / "exercise/nested/unit-only.json").read_bytes()
+    assert policy_qualification._file_map(gate) == gate_before
+    output_before = policy_qualification._file_map(output)
+    with pytest.raises(NumericalEvidenceError, match="output exists"):
+        policy_qualification.create_policy_stateful_profile_evidence(
+            profile_id=PROFILE_ID, gate_root=gate, output=output,
+        )
+    assert policy_qualification._file_map(output) == output_before
+
+
 def _command(report: dict[str, Any], phase: str) -> dict[str, Any]:
     commands = cast(list[dict[str, Any]], report["commands"])
     return next(command for command in commands if command["phase"] == phase)
@@ -410,6 +473,7 @@ def test_junit_requires_new_policy_regressions_to_have_executed_not_skipped(tmp_
     assert {
         "test_actual_quality_main_native_wire_matches_the_quality_specific_reader",
         "test_real_quality_producer_wire_survives_full_portable_component",
+        "test_policy_profile_writer_materializes_nested_metadata_for_real_reader",
     } <= policy_qualification.REQUIRED_EXECUTED_REGRESSIONS
     document = ET.Element("testsuite")
     for name in sorted(policy_qualification.REQUIRED_EXECUTED_REGRESSIONS):
