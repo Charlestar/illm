@@ -74,6 +74,10 @@ as a release profile. The published v0.1.0 tag and bundle remain immutable.
 
 9. Commit/push the generated bundle without changing qualified source bytes.
    Wait for all CI jobs on that exact commit; an old green run is not sufficient.
+   Record the workflow run ID and attempt. In both reference matrix artifacts,
+   find v02-release-snapshot.json (generated under out/v0.1). Require status=pass,
+   source_binding=current, and released_metadata=true. Compare verified_commit and manifest_digest with
+   the publication commit and the independently verified release manifest.
    CI checks released metadata and current source on final package0.2.0 and on
    refs/tags/v0.2.0. Later-version main checks this old bundle historically, so a
    future V0.3 change does not pretend to be the V0.2 qualified source.
