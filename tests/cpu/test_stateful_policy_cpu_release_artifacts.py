@@ -26,8 +26,11 @@ _CLEANROOM = "clean-room-release-v1"
 _SOURCE = {field: sha256_bytes(field.encode()) for field in ("project_root_digest", "bootstrap_digest", "base_lock_digest")}
 _ROLLBACK = sha256_bytes(b"verified rollback")
 _SUCCESS = "exercise/captures/success"
+_ROLLBACK_CAPTURE = "captures/candidate-c"
 _PROFILE_DIGESTS = ("profile_digest", "evidence_digest", "environment_manifest_digest", "execution_binding_digest")
 _Profiles = dict[str, tuple[Path, dict[str, Any], dict[str, Any]]]
+_VerifiedProfiles = tuple[_Profiles, dict[str, dict[str, Any]]]
+_VerifiedRollback = tuple[Path, dict[str, Any], dict[str, Any]]
 
 
 def _write(root: Path, relative: str, raw: bytes) -> str:
@@ -43,7 +46,7 @@ def _manifest_bytes(manifest: dict[str, Any]) -> bytes:
 
 
 @pytest.fixture
-def verified_profiles(tmp_path: Path) -> tuple[_Profiles, dict[str, dict[str, Any]]]:
+def verified_profiles(tmp_path: Path) -> _VerifiedProfiles:
     # This fixture stands at the output of the complete CPU profile verifier.
     # It exercises the bounded byte re-read and pin join, not event replay.
     profiles: _Profiles = {}
@@ -96,17 +99,52 @@ def verified_profiles(tmp_path: Path) -> tuple[_Profiles, dict[str, dict[str, An
     return profiles, manifests
 
 
-def test_extracts_bound_cpu_release_references(verified_profiles: tuple[_Profiles, dict[str, dict[str, Any]]]) -> None:
+@pytest.fixture
+def verified_rollback(tmp_path: Path, verified_profiles: _VerifiedProfiles) -> _VerifiedRollback:
+    root = tmp_path / "rollback"
     profiles, manifests = verified_profiles
-    result = _derive_policy_cpu_release_artifacts(profiles, rollback_report_digest=_ROLLBACK)
-    primary = manifests["success"]
+    events_path = f"{_ROLLBACK_CAPTURE}/events.jsonl"
+    files = {events_path: _write(root, events_path, b'{"capture_id":"rollback-v2-candidate-c"}\n')}
+    manifest = {
+        **manifests["success"],
+        "request_id": "rollback-v2-candidate-c",
+        "files": {"events.jsonl": files[events_path]},
+    }
+    manifest_path = f"{_ROLLBACK_CAPTURE}/capture-manifest.json"
+    files[manifest_path] = _write(root, manifest_path, _manifest_bytes(manifest))
+    report = {
+        "report_digest": _ROLLBACK,
+        "source_identity": dict(_SOURCE),
+        "execution_binding_digest": profiles[PRIMARY][1]["execution_binding_digest"],
+        "files": files,
+        "captures": {"candidate_c": {
+            "relative_path": _ROLLBACK_CAPTURE,
+            "schema_version": CAPTURE_MANIFEST_SCHEMA_VERSION,
+            "manifest_digest": manifest["manifest_digest"],
+            "memory_plan_digest": manifest["memory_plan_digest"],
+        }},
+    }
+    return root, report, manifest
+
+
+def _derive(profiles: _Profiles, verified_rollback: _VerifiedRollback) -> dict[str, Any]:
+    root, report, _ = verified_rollback
+    return _derive_policy_cpu_release_artifacts(profiles, rollback_root=root, rollback_report=report)
+
+
+def test_extracts_bound_cpu_release_references(
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback,
+) -> None:
+    profiles, manifests = verified_profiles
+    result = _derive(profiles, verified_rollback)
+    _, _, primary = verified_rollback
     assert set(result) == {
         "schema_version", "report_kind", "scope", "source_identity", "qualification_profiles", "capture_manifests",
         "capture_manifest_digest", "primary_capture_identity", "test_artifacts", "rollback_report_digest",
         "learning_digest", "artifacts_digest",
     }
-    assert result["schema_version"] == 1
-    assert result["report_kind"] == "illm-v02-policy-cpu-release-artifacts-v1"
+    assert result["schema_version"] == 2
+    assert result["report_kind"] == "illm-v02-policy-cpu-release-artifacts-v2"
     assert result["scope"] == "cpu-release-artifacts-only"
     assert result["source_identity"] == _SOURCE
     assert result["qualification_profiles"] == [
@@ -116,12 +154,14 @@ def test_extracts_bound_cpu_release_references(verified_profiles: tuple[_Profile
     ]
     assert result["capture_manifests"] == {name: manifest["manifest_digest"] for name, manifest in manifests.items()}
     assert result["capture_manifest_digest"] == primary["manifest_digest"]
+    assert result["capture_manifest_digest"] != result["capture_manifests"]["success"]
     assert result["primary_capture_identity"] == {
         **primary["identity"],
         **{field: primary[field] for field in ("memory_plan_digest", "sampling_spec_digest", "event_catalog",
                                               "event_envelope_version", "capabilities")},
         "event_stream_sha256": primary["files"]["events.jsonl"],
     }
+    assert result["primary_capture_identity"]["event_stream_sha256"] != manifests["success"]["files"]["events.jsonl"]
     assert result["test_artifacts"] == {
         profile_id: {"junit_sha256": index["files"]["policy-cpu/junit.xml"],
                      "quality_sha256": index["files"]["policy-cpu/quality.json"]}
@@ -130,7 +170,7 @@ def test_extracts_bound_cpu_release_references(verified_profiles: tuple[_Profile
     assert result["rollback_report_digest"] == _ROLLBACK
     assert result["learning_digest"] == profiles[PRIMARY][1]["components"]["learning"]
     assert result["artifacts_digest"] == sha256_json({key: value for key, value in result.items() if key != "artifacts_digest"})
-    assert result == _derive_policy_cpu_release_artifacts(dict(reversed(profiles.items())), rollback_report_digest=_ROLLBACK)
+    assert result == _derive(dict(reversed(profiles.items())), verified_rollback)
 
 
 @pytest.mark.parametrize("profile_id,relative", [
@@ -139,17 +179,17 @@ def test_extracts_bound_cpu_release_references(verified_profiles: tuple[_Profile
     (_CLEANROOM, "policy-cpu/quality.json"),
 ])
 def test_rejects_file_substitution_after_profile_verification(
-    verified_profiles: tuple[_Profiles, dict[str, dict[str, Any]]], profile_id: str, relative: str,
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback, profile_id: str, relative: str,
 ) -> None:
     profiles, _ = verified_profiles
     path = profiles[profile_id][0] / relative
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(NumericalEvidenceError, match="bytes differ from the verified index"):
-        _derive_policy_cpu_release_artifacts(profiles, rollback_report_digest=_ROLLBACK)
+        _derive(profiles, verified_rollback)
 
 
 def test_rejects_resealed_manifest_without_matching_verified_pin(
-    verified_profiles: tuple[_Profiles, dict[str, dict[str, Any]]],
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback,
 ) -> None:
     profiles, manifests = verified_profiles
     root, _, _ = profiles[PRIMARY]
@@ -157,7 +197,7 @@ def test_rejects_resealed_manifest_without_matching_verified_pin(
     manifest["memory_plan_digest"] = sha256_bytes(b"unverified memory plan")
     _write(root, _SUCCESS + "/capture-manifest.json", _manifest_bytes(manifest))
     with pytest.raises(NumericalEvidenceError, match="bytes differ from the verified index"):
-        _derive_policy_cpu_release_artifacts(profiles, rollback_report_digest=_ROLLBACK)
+        _derive(profiles, verified_rollback)
 
 
 @pytest.mark.parametrize(("field", "reason"), [
@@ -165,7 +205,7 @@ def test_rejects_resealed_manifest_without_matching_verified_pin(
     ("files", "event, MemoryPlan or sampling digest differs"),
 ])
 def test_rejects_pinned_capture_with_inconsistent_profile_facts(
-    verified_profiles: tuple[_Profiles, dict[str, dict[str, Any]]], field: str, reason: str,
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback, field: str, reason: str,
 ) -> None:
     profiles, manifests = verified_profiles
     root, _, index = profiles[PRIMARY]
@@ -175,4 +215,45 @@ def test_rejects_pinned_capture_with_inconsistent_profile_facts(
     relative = _SUCCESS + "/capture-manifest.json"
     index["files"][relative] = _write(root, relative, _manifest_bytes(manifest))
     with pytest.raises(NumericalEvidenceError, match=reason):
-        _derive_policy_cpu_release_artifacts(profiles, rollback_report_digest=_ROLLBACK)
+        _derive(profiles, verified_rollback)
+
+
+@pytest.mark.parametrize("filename", ["capture-manifest.json", "events.jsonl"])
+def test_rejects_rollback_capture_byte_substitution(
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback, filename: str,
+) -> None:
+    profiles, _ = verified_profiles
+    root, _, _ = verified_rollback
+    path = root / _ROLLBACK_CAPTURE / filename
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(NumericalEvidenceError, match="bytes differ from the verified index"):
+        _derive(profiles, verified_rollback)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("relative_path", _SUCCESS),
+    ("schema_version", 2),
+    ("manifest_digest", sha256_bytes(b"another capture")),
+    ("memory_plan_digest", sha256_bytes(b"another memory plan")),
+])
+def test_rejects_inconsistent_rollback_capture_receipt(
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback, field: str, value: object,
+) -> None:
+    profiles, _ = verified_profiles
+    _, report, _ = verified_rollback
+    report["captures"]["candidate_c"][field] = value
+    with pytest.raises(NumericalEvidenceError, match="rollback"):
+        _derive(profiles, verified_rollback)
+
+
+def test_rejects_rollback_capture_with_different_profile_execution_binding(
+    verified_profiles: _VerifiedProfiles, verified_rollback: _VerifiedRollback,
+) -> None:
+    profiles, _ = verified_profiles
+    root, report, manifest = verified_rollback
+    manifest["execution_binding_digest"] = sha256_bytes(b"another execution binding")
+    relative = f"{_ROLLBACK_CAPTURE}/capture-manifest.json"
+    report["files"][relative] = _write(root, relative, _manifest_bytes(manifest))
+    report["captures"]["candidate_c"]["manifest_digest"] = manifest["manifest_digest"]
+    with pytest.raises(NumericalEvidenceError, match="complete, source-bound R0 contract"):
+        _derive(profiles, verified_rollback)

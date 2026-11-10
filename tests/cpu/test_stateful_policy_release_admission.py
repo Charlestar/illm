@@ -23,6 +23,7 @@ from test_stateful_policy_release_documents import _DocumentsFixture, _ROLES, _s
 
 
 _ROOT = Path(__file__).resolve().parents[2]
+_GPU_COMMIT = "a" * 40
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,7 @@ def test_gpu_components_are_read_under_the_current_source_without_admission(
         "hard_gate_result": "fail" if status == "fail" else "incomplete", "sequence_compatibility": "pass",
         "legacy_elementwise_compatibility": "fail", "benchmark_report_digests": {"bf16-tuning": "c" * 64},
         "remaining_gpu_gates": ["worker_provenance_and_process_independence"],
+        "git_commit": _GPU_COMMIT, "git_commit_binding": "external_pin",
     }
     calls: list[dict[str, Any]] = []
 
@@ -227,14 +229,14 @@ def test_gpu_components_are_read_under_the_current_source_without_admission(
 
     monkeypatch.setattr(admission, "verify_policy_gpu_components", verify)
     result = admission.evaluate_policy_release_admission(
-        **evidence.inputs, gpu_components_root=root, gpu_components_manifest_sha256=pin,
+        **evidence.inputs, gpu_components_root=root, gpu_components_manifest_sha256=pin, gpu_qualification_commit=_GPU_COMMIT,
     )
     _assert_no_go(result)
     assert result["gpu_components"] == facts and result["gpu_profile"]["status"] == "missing"
     assert calls == [{
         "manifest_sha256": pin, "expected_source_identity": evidence.metadata["source_identity"],
         "v01_release_root": evidence.inputs["source_root"] / "release" / "v0.1.0",
-        "process_evidence": None,
+        "process_evidence": None, "expected_git_commit": _GPU_COMMIT,
     }]
     assert ("gpu_component_readback_" + status in result["blockers"]) is (status != "pass")
 
@@ -251,6 +253,22 @@ def test_gpu_components_root_and_pin_are_an_explicit_pair(
     assert not evidence.cpu_calls
 
 
+@pytest.mark.parametrize(("offer", "commit", "message"), [
+    (True, None, "require an independent qualification commit pin"),
+    (False, _GPU_COMMIT, "require an independent qualification commit pin"),
+    (True, "a" * 12, "full lowercase Git SHA"),
+])
+def test_gpu_components_require_a_full_independent_qualification_commit(
+    evidence: _AdmissionFixture, tmp_path: Path, offer: bool, commit: str | None, message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        admission.evaluate_policy_release_admission(
+            **evidence.inputs, gpu_components_root=tmp_path / "gpu" if offer else None,
+            gpu_components_manifest_sha256="a" * 64 if offer else None, gpu_qualification_commit=commit,
+        )
+    assert not evidence.cpu_calls
+
+
 def test_process_records_require_current_worker_source_authority(
     evidence: _AdmissionFixture, tmp_path: Path,
 ) -> None:
@@ -260,6 +278,7 @@ def test_process_records_require_current_worker_source_authority(
     with pytest.raises(ValueError, match="GPU worker source is absent"):
         admission.evaluate_policy_release_admission(
             **evidence.inputs, **process_args, gpu_components_root=tmp_path / "gpu", gpu_components_manifest_sha256="b" * 64,
+            gpu_qualification_commit=_GPU_COMMIT,
         )
     assert not evidence.cpu_calls
 
@@ -283,11 +302,13 @@ def test_admission_binds_process_records_to_source_and_existing_budget_receipts(
         return {"scope": "gpu-release-components-only", "verification_digest": "b" * 64,
                 "components_result": "pass", "hard_gate_result": "incomplete", "sequence_compatibility": "pass",
                 "legacy_elementwise_compatibility": "fail", "benchmark_report_digests": {}, "remaining_gpu_gates": [],
+                "git_commit": _GPU_COMMIT, "git_commit_binding": "external_pin",
                 "process_records": records}
 
     monkeypatch.setattr(admission, "verify_policy_gpu_components", verify)
     result = admission.evaluate_policy_release_admission(
         **evidence.inputs, gpu_components_root=components_root, gpu_components_manifest_sha256="c" * 64,
+        gpu_qualification_commit=_GPU_COMMIT,
         gpu_process_root=process_root, gpu_process_manifest_sha256="a" * 64,
     )
     _assert_no_go(result)
@@ -319,3 +340,8 @@ def test_builder_dispatches_explicit_policy_admission_and_returns_no_go_json(
     captured = capsys.readouterr()
     assert not captured.out
     assert json.loads(captured.err)["status"] == "invalid_input"
+    args[args.index("--ledger-sha256") + 1] = evidence.inputs["expected_ledger_sha256"]
+    args.extend(("--gpu-qualification-commit", _GPU_COMMIT))
+    assert builder.main(args) == 1
+    captured = capsys.readouterr()
+    assert "independent qualification commit pin" in json.loads(captured.err)["error"]

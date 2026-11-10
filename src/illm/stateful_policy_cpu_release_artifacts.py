@@ -27,10 +27,11 @@ from illm.stateful_policy_gate_contract import (
     REQUIRED_POLICY_CAPTURE_IDS,
 )
 from illm.stateful_policy_release_documents import _read_bounded
+from illm.stateful_policy_rollback import CAPTURE_PATHS
 from illm.stateful_release import MAX_FILE_BYTES, PRIMARY
 
 
-_REPORT_KIND = "illm-v02-policy-cpu-release-artifacts-v1"
+_REPORT_KIND = "illm-v02-policy-cpu-release-artifacts-v2"
 _PROFILE_DIGEST_FIELDS = (
     "profile_digest", "evidence_digest", "environment_manifest_digest", "execution_binding_digest",
 )
@@ -58,12 +59,11 @@ def _pinned_bytes(root: Path, files: Mapping[str, Any], relative: str, limit: in
 
 
 def _capture_reference(
-    root: Path, files: Mapping[str, Any], capture_id: str, binding_digest: str,
+    root: Path, files: Mapping[str, Any], relative: str, binding_digest: str,
 ) -> tuple[str, dict[str, Any]]:
-    relative = f"exercise/captures/{capture_id}"
     raw, _ = _pinned_bytes(root, files, f"{relative}/{MANIFEST_FILE}", _ARCHIVE_FILE_LIMITS[MANIFEST_FILE])
     _, event_pin = _pinned_bytes(root, files, f"{relative}/{_EVENTS_FILE}", _ARCHIVE_FILE_LIMITS[_EVENTS_FILE])
-    manifest = strict_json(raw, label=f"CPU release capture manifest {capture_id}")
+    manifest = strict_json(raw, label=f"CPU release capture manifest {relative}")
     _require(
         type(manifest) is dict and type(manifest.get("schema_version")) is int
         and manifest["schema_version"] == CAPTURE_MANIFEST_SCHEMA_VERSION
@@ -76,23 +76,23 @@ def _capture_reference(
         and manifest.get("capabilities") == list(CAPTURE_CAPABILITIES)
         and manifest.get("protocol_sha256") == PROTOCOL_SHA256
         and manifest.get("execution_binding_digest") == binding_digest,
-        f"capture {capture_id} differs from the complete, source-bound R0 contract",
+        f"capture {relative} differs from the complete, source-bound R0 contract",
     )
     digest = manifest.get("manifest_digest")
     _require(
         _digest(digest) and digest == sha256_json({key: value for key, value in manifest.items() if key != "manifest_digest"}),
-        f"capture {capture_id} canonical manifest digest differs",
+        f"capture {relative} canonical manifest digest differs",
     )
     identity, members = manifest.get("identity"), manifest.get("files")
     _require(
         type(identity) is dict and identity.get("model_spec_id") == TINY_SPEC_ID
         and identity.get("weights_digest") == TINY_WEIGHTS_DIGEST,
-        f"capture {capture_id} does not bind the Tiny model and weights",
+        f"capture {relative} does not bind the Tiny model and weights",
     )
     _require(
         type(members) is dict and members.get(_EVENTS_FILE) == event_pin
         and _digest(manifest.get("memory_plan_digest")) and _digest(manifest.get("sampling_spec_digest")),
-        f"capture {capture_id} event, MemoryPlan or sampling digest differs",
+        f"capture {relative} event, MemoryPlan or sampling digest differs",
     )
     return cast(str, digest), {
         "model_spec_id": identity["model_spec_id"], "weights_digest": identity["weights_digest"],
@@ -103,7 +103,8 @@ def _capture_reference(
 
 
 def _derive_policy_cpu_release_artifacts(
-    profiles: Mapping[str, tuple[Path, Mapping[str, Any], Mapping[str, Any]]], *, rollback_report_digest: str,
+    profiles: Mapping[str, tuple[Path, Mapping[str, Any], Mapping[str, Any]]],
+    *, rollback_root: Path, rollback_report: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Re-pin relevant bytes against the rederived indexes before exporting references."""
     _require(profiles.keys() == POLICY_CPU_PROFILE_IDS, "both verified CPU profiles are required")
@@ -115,6 +116,7 @@ def _derive_policy_cpu_release_artifacts(
     )
     components = primary.get("components")
     _require(isinstance(components, Mapping) and _digest(components.get("learning")), "primary learning digest is missing")
+    rollback_report_digest = rollback_report.get("report_digest")
     _require(_digest(rollback_report_digest), "verified rollback report digest is missing")
     references = []
     tests = {}
@@ -138,21 +140,32 @@ def _derive_policy_cpu_release_artifacts(
             field: _pinned_bytes(root, cast(Mapping[str, str], files), relative, limit)[1]
             for field, (relative, limit) in _TEST_FILES.items()
         }
+    binding = primary["execution_binding_digest"]
     captures = {
         capture_id: _capture_reference(
-            primary_root, primary_index["files"], capture_id, primary["execution_binding_digest"],
-        )
+            primary_root, primary_index["files"], f"exercise/captures/{capture_id}", binding,
+        )[0]
         for capture_id in REQUIRED_POLICY_CAPTURE_IDS
     }
+    # Rollback runs a fresh primary request. The profile exercise success is
+    # a separate lifecycle capture, even when both use the same execution binding.
+    rollback_path = CAPTURE_PATHS["candidate_c"]
+    primary_digest, primary_identity = _capture_reference(
+        rollback_root, rollback_report["files"], rollback_path, binding,
+    )
+    _require(rollback_report["captures"].get("candidate_c") == {
+        "relative_path": rollback_path, "schema_version": CAPTURE_MANIFEST_SCHEMA_VERSION,
+        "manifest_digest": primary_digest, "memory_plan_digest": primary_identity["memory_plan_digest"],
+    }, "release primary capture differs from the verified rollback receipt")
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "report_kind": _REPORT_KIND,
         "scope": "cpu-release-artifacts-only",
         "source_identity": dict(cast(Mapping[str, str], source)),
         "qualification_profiles": references,
-        "capture_manifests": {capture_id: digest for capture_id, (digest, _) in captures.items()},
-        "capture_manifest_digest": captures["success"][0],
-        "primary_capture_identity": captures["success"][1],
+        "capture_manifests": captures,
+        "capture_manifest_digest": primary_digest,
+        "primary_capture_identity": primary_identity,
         "test_artifacts": tests,
         "rollback_report_digest": rollback_report_digest,
         "learning_digest": cast(Mapping[str, str], components)["learning"],

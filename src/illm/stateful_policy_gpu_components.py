@@ -88,13 +88,16 @@ def _worker_outputs(numerical: Mapping[str, Mapping[str, Any]]) -> dict[str, dic
 
 def verify_policy_gpu_components(
     root: Path, *, manifest_sha256: str, expected_source_identity: Mapping[str, str], v01_release_root: Path,
-    process_evidence: PolicyGpuProcessEvidence | None = None,
+    process_evidence: PolicyGpuProcessEvidence | None = None, expected_git_commit: str | None = None,
 ) -> dict[str, Any]:
     """Verify the component bytes and joins without launching a worker or granting qualification."""
     expected_source = dict(expected_source_identity)
     _require(set(expected_source) == SOURCE_FIELDS and all(_digest(pin) for pin in expected_source.values()),
              "an independently supplied source identity is required")
     _require(_digest(manifest_sha256), "an external manifest byte SHA-256 is required")
+    if expected_git_commit is not None:
+        _require(isinstance(expected_git_commit, str) and _GIT_COMMIT.fullmatch(expected_git_commit) is not None,
+                 "the external qualification commit must be a full lowercase Git SHA")
     root = _directory(root, {"manifest.json", "inputs.json", "environment", "numerical", "benchmark"})
     raw = _read_bounded(root / "manifest.json", 256 * 1024, label="GPU components manifest")
     _require(sha256_bytes(raw) == manifest_sha256, "manifest bytes differ from the external pin")
@@ -108,6 +111,8 @@ def verify_policy_gpu_components(
     toolchain_pin = manifest["toolchain_manifest_digest"]
     benchmark_pin = manifest["benchmark_manifest_sha256"]
     _require(isinstance(commit, str) and _GIT_COMMIT.fullmatch(commit) is not None, "expected a full Git commit identity")
+    _require(expected_git_commit is None or commit == expected_git_commit,
+             "manifest belongs to a different qualification commit")
     _require(_digest(toolchain_pin) and _digest(benchmark_pin), "toolchain or benchmark manifest pin is invalid")
     pins = _closed(manifest["numerical_manifest_sha256"], set(_DTYPES), "numerical manifests")
     numerical_root = _directory(root / "numerical", set(_DTYPES))
@@ -157,6 +162,7 @@ def verify_policy_gpu_components(
     result: dict[str, Any] = {
         "schema_version": 1, "report_kind": _RESULT_KIND, "scope": "gpu-release-components-only",
         "profile_id": POLICY_GPU_PROFILE_ID, "source_identity": expected_source, "git_commit": commit,
+        "git_commit_binding": "manifest_only" if expected_git_commit is None else "external_pin",
         "protocol_sha256": PROTOCOL_SHA256, "input_manifest_digest": INPUT_MANIFEST_DIGEST,
         "archive_manifest_sha256": manifest_sha256, "environment": environment, "numerical": numerical, "benchmark": benchmark,
         "benchmark_report_digests": {name: cell["report_digest"] for name, cell in cells.items()},
@@ -189,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--expected-git-commit", help="External full Git SHA of the qualification source")
     parser.add_argument("--v01-release", type=Path, required=True)
     for name in sorted(SOURCE_FIELDS):
         parser.add_argument("--" + name.replace("_", "-"), required=True)
@@ -197,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = verify_policy_gpu_components(
             args.root, manifest_sha256=args.manifest_sha256, v01_release_root=args.v01_release,
             expected_source_identity={name: getattr(args, name) for name in SOURCE_FIELDS},
+            expected_git_commit=args.expected_git_commit,
         )
     except (OSError, ValueError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "gpu_authorized": False}), file=sys.stderr)

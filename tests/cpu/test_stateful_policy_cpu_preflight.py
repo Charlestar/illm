@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -82,8 +83,11 @@ def test_release_artifacts_use_verified_profile_indexes_and_rollback(
     kwargs, profiles, rollback = joins
     projected = {"scope": "cpu-release-artifacts-only", "artifacts_digest": "a" * 64}
 
-    def derive(evidence: dict[str, Any], *, rollback_report_digest: str) -> dict[str, Any]:
-        assert rollback_report_digest == rollback["report_digest"]
+    def derive(
+        evidence: dict[str, Any], *, rollback_root: Path, rollback_report: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        assert rollback_root == kwargs["rollback"]
+        assert rollback_report is rollback
         assert evidence == {
             profile_id: (kwargs[role], profile, {"runtime_profile_id": POLICY_PROFILE_RUNTIME_IDS[profile_id]})
             for profile_id, role, profile in zip(

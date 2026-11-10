@@ -22,7 +22,7 @@ from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER, verify_policy_
 from illm.stateful_policy_gate_contract import (
     APPROVAL_SHA256, POLICY_GPU_DEFERRED_REASON, POLICY_GPU_PROFILE_ID, PROTOCOL_SHA256,
 )
-from illm.stateful_policy_gpu_components import verify_policy_gpu_components
+from illm.stateful_policy_gpu_components import _GIT_COMMIT, verify_policy_gpu_components
 from illm.stateful_policy_gpu_process_archive import WORKER_SOURCE_PATH, PolicyGpuProcessEvidence
 from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, SCHEMA_VERSION
 from illm.stateful_policy_release_documents import _FROZEN_DIGESTS, _bound_document_snapshot, _json_object, _read_bounded
@@ -82,11 +82,17 @@ def evaluate_policy_release_admission(
     occupancy_ledger: Path, occupancy_receipts: Path, expected_ledger_sha256: str,
     documentation_root: Path | None = None, gpu_profile: Path | None = None,
     gpu_components_root: Path | None = None, gpu_components_manifest_sha256: str | None = None,
+    gpu_qualification_commit: str | None = None,
     gpu_process_root: Path | None = None, gpu_process_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read source-bound evidence and explain why policy assembly cannot proceed."""
     _require((gpu_components_root is None) == (gpu_components_manifest_sha256 is None),
              "GPU components root and external manifest byte pin are both required")
+    _require((gpu_components_root is None) == (gpu_qualification_commit is None),
+             "GPU components require an independent qualification commit pin")
+    if gpu_qualification_commit is not None:
+        _require(isinstance(gpu_qualification_commit, str) and _GIT_COMMIT.fullmatch(gpu_qualification_commit) is not None,
+                 "the qualification commit pin must be a full lowercase Git SHA")
     _require((gpu_process_root is None) == (gpu_process_manifest_sha256 is None),
              "GPU process root and external manifest byte pin are both required")
     _require(gpu_process_root is None or gpu_components_root is not None, "GPU process records require GPU components")
@@ -171,11 +177,12 @@ def evaluate_policy_release_admission(
         components = verify_policy_gpu_components(
             components_root, manifest_sha256=gpu_components_manifest_sha256,
             expected_source_identity=expected, v01_release_root=source_root / "release" / "v0.1.0",
-            process_evidence=process_evidence,
+            process_evidence=process_evidence, expected_git_commit=gpu_qualification_commit,
         )
         result["gpu_components"] = {name: components[name] for name in (
             "scope", "verification_digest", "components_result", "hard_gate_result", "sequence_compatibility",
             "legacy_elementwise_compatibility", "benchmark_report_digests", "remaining_gpu_gates",
+            "git_commit", "git_commit_binding",
         )}
         if components["components_result"] != "pass":
             blockers.append("gpu_component_readback_" + components["components_result"])
@@ -197,6 +204,7 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
     parser.add_argument("--gpu-profile", type=Path, help="An offered GPU evidence slot. No file is opened without a reader.")
     parser.add_argument("--gpu-components", type=Path, help="Read the archived numerical, environment and benchmark components")
     parser.add_argument("--gpu-components-manifest-sha256", help="External pin for the GPU component manifest bytes")
+    parser.add_argument("--gpu-qualification-commit", help="External full Git SHA of the source used for GPU qualification")
     parser.add_argument("--gpu-process", type=Path, help="Read worker records for the supplied GPU components")
     parser.add_argument("--gpu-process-manifest-sha256", help="External pin for the GPU process manifest bytes")
     args = parser.parse_args(argv)
@@ -206,6 +214,7 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
             rollback=args.rollback, occupancy_ledger=args.occupancy_ledger, occupancy_receipts=args.occupancy_receipts,
             expected_ledger_sha256=args.ledger_sha256, documentation_root=args.documentation_root, gpu_profile=args.gpu_profile,
             gpu_components_root=args.gpu_components, gpu_components_manifest_sha256=args.gpu_components_manifest_sha256,
+            gpu_qualification_commit=args.gpu_qualification_commit,
             gpu_process_root=args.gpu_process, gpu_process_manifest_sha256=args.gpu_process_manifest_sha256,
         )
     except (OSError, ValueError, TypeError, KeyError, IllmError) as exc:

@@ -108,7 +108,7 @@ def verify_policy_cpu_prerequisites(
         from illm.stateful_policy_cpu_release_artifacts import _derive_policy_cpu_release_artifacts
 
         result["release_artifacts"] = _derive_policy_cpu_release_artifacts(
-            verified_profiles, rollback_report_digest=report["report_digest"],
+            verified_profiles, rollback_root=roots[2], rollback_report=report,
         )
     result["report_digest"] = sha256_json(result)
     return result

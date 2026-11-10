@@ -47,18 +47,23 @@ class _Archive:
         (self.root / "manifest.json").write_bytes(raw)
         return sha256_bytes(raw)
 
-    def verify(self, *, process_evidence: PolicyGpuProcessEvidence | None = None) -> dict[str, Any]:
+    def verify(
+        self, *, process_evidence: PolicyGpuProcessEvidence | None = None, expected_git_commit: str | None = None,
+    ) -> dict[str, Any]:
         return components.verify_policy_gpu_components(
             self.root, manifest_sha256=self.pin(), expected_source_identity=_SOURCE, v01_release_root=_RELEASE,
-            process_evidence=process_evidence,
+            process_evidence=process_evidence, expected_git_commit=expected_git_commit,
         )
 
-    def cli(self, pin: str) -> int:
-        return components.main([
+    def cli(self, pin: str, *, expected_git_commit: str | None = None) -> int:
+        args = [
             str(self.root), "--manifest-sha256", pin, "--v01-release", str(_RELEASE),
             "--project-root-digest", _SOURCE["project_root_digest"], "--bootstrap-digest", _SOURCE["bootstrap_digest"],
             "--base-lock-digest", _SOURCE["base_lock_digest"],
-        ])
+        ]
+        if expected_git_commit is not None:
+            args.extend(("--expected-git-commit", expected_git_commit))
+        return components.main(args)
 
 
 @pytest.fixture
@@ -185,7 +190,7 @@ def test_worker_outputs_join_individual_verified_pack_pins(
         return facts
 
     monkeypatch.setattr(components, "verify_policy_gpu_process_archive", verify)
-    result = archive.verify(process_evidence=evidence)
+    result = archive.verify(process_evidence=evidence, expected_git_commit=_COMMIT)
     assert archive.calls == ["environment", "benchmark", "bf16", "fp16", "process"]
     assert result["process_records"] == facts
     assert result["process_independence_verified"] is False
@@ -197,6 +202,7 @@ def test_component_pass_preserves_advisory_and_grants_no_qualification(archive: 
     assert archive.calls == ["environment", "benchmark", "bf16", "fp16"]
     assert result["profile_id"] == POLICY_GPU_PROFILE_ID
     assert result["scope"] == "gpu-release-components-only"
+    assert result["git_commit"] == _COMMIT and result["git_commit_binding"] == "manifest_only"
     assert result["components_result"] == result["sequence_compatibility"] == "pass"
     assert result["legacy_elementwise_compatibility"] == "fail"
     assert result["hard_gate_result"] == "incomplete"
@@ -233,10 +239,11 @@ def test_cli_keeps_incomplete_and_hard_failure_separate(
     elif failure == "decode_path":
         fp16["cases"][0]["hard_failure"] = True
     fp16["hard_failure"] = failure != "none"
-    assert archive.cli(archive.pin()) == exit_code
+    assert archive.cli(archive.pin(), expected_git_commit=_COMMIT) == exit_code
     output = capsys.readouterr()
     assert output.err == ""
     result = json.loads(output.out)
+    assert result["git_commit"] == _COMMIT and result["git_commit_binding"] == "external_pin"
     assert result["components_result"] == ("pass" if failure == "none" else hard_gate)
     assert result["hard_gate_result"] == hard_gate and result["sequence_compatibility"] == sequence
     assert result["legacy_elementwise_compatibility"] == "fail"
@@ -293,6 +300,20 @@ def test_external_manifest_pin_is_required_before_join(archive: _Archive, capsys
     assert archive.cli("b" * 64) == 1
     output = capsys.readouterr()
     assert output.out == "" and json.loads(output.err)["status"] == "invalid_input"
+    assert archive.calls == []
+
+
+def test_re_pinned_outer_manifest_with_foreign_commit_is_rejected(archive: _Archive) -> None:
+    archive.manifest["git_commit"] = "f" * 40
+    with pytest.raises(NumericalEvidenceError, match="different qualification commit"):
+        archive.verify(expected_git_commit=_COMMIT)
+    assert archive.calls == []
+
+
+@pytest.mark.parametrize("pin", ["", "A" * 40, "a" * 12])
+def test_malformed_expected_commit_is_rejected_before_join(archive: _Archive, pin: str) -> None:
+    with pytest.raises(NumericalEvidenceError, match="full lowercase Git SHA"):
+        archive.verify(expected_git_commit=pin)
     assert archive.calls == []
 
 
