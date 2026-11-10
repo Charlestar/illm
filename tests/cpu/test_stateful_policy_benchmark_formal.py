@@ -206,7 +206,7 @@ def test_formal_reports_rederive_four_cells_and_measured_only_metrics(
                if row["capture_manifest_digest"] is not None]
     assert len(replayed) == len(on_rows) == 80
     for (path, call), row in zip(replayed, on_rows, strict=True):
-        assert path == evidence.captures / row["request_id"] and path.is_dir()
+        assert path.is_dir() and path.samefile(evidence.captures / row["request_id"])
         assert call["request_id"] == row["request_id"]
         assert call["manifest_digest"] == row["capture_manifest_digest"]
         assert call["execution_binding"] == evidence.identity["execution_binding"]
