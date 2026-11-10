@@ -16,7 +16,9 @@ import illm.release_transport as transport
 from illm.canonical import canonical_json_bytes
 from illm.domain.errors import IllmError
 from illm.reference_qualification import _fs
-from illm.release_transport import TransportLimits, pack_transport, restore_transport
+from illm.release_transport import (
+    PinnedTransportTree, TransportLimits, pack_pinned_transport, pack_transport, restore_transport,
+)
 from illm.release_transport_codec import decode_gzip_parts
 
 
@@ -198,3 +200,140 @@ def test_failed_pack_preserves_incomplete_marker(tmp_path: Path, tree: Path) -> 
         pack_transport(tree, output, limits=TransportLimits(4096, 1, 64))
     assert (output / "INCOMPLETE").is_file()
     assert not (output / "manifest.json").exists()
+
+
+def test_pack_pinned_trees_roundtrip_exact_selection(tmp_path: Path, tree: Path) -> None:
+    rollback = tmp_path / "rollback"
+    (rollback / "local-only").mkdir(parents=True)
+    (rollback / "local-only" / "unlisted").write_bytes(b"x" * (_LIMITS.max_expanded_bytes + 1))
+    (rollback / "report.json").write_bytes(b"exact rollback report\n")
+    selected = {
+        "rollback/report.json": (rollback / "report.json").read_bytes(),
+        "capture/incomplete-exporter/INCOMPLETE": (tree / "capture/INCOMPLETE").read_bytes(),
+        "capture/incomplete-exporter/events.jsonl": (tree / "capture/events.jsonl").read_bytes(),
+        "COMPLETE": (tree / "COMPLETE").read_bytes(),
+    }
+    trees = [
+        PinnedTransportTree(rollback, "rollback", {"report.json": sha256(selected["rollback/report.json"]).hexdigest()}),
+        PinnedTransportTree(tree / "capture", "capture/incomplete-exporter", {
+            name: sha256(selected["capture/incomplete-exporter/" + name]).hexdigest()
+            for name in ("INCOMPLETE", "events.jsonl")
+        }),
+        PinnedTransportTree(tree, "", {"COMPLETE": sha256(selected["COMPLETE"]).hexdigest()}),
+    ]
+    archive = tmp_path / "pinned"
+    pin = pack_pinned_transport(trees, archive, limits=_LIMITS)
+    assert pin == sha256((archive / "manifest.json").read_bytes()).hexdigest()
+    assert [member["path"] for member in _manifest(archive)["files"]] == sorted(selected)
+    restored = tmp_path / "restored"
+    restore_transport(archive, restored, manifest_sha256=pin, limits=_LIMITS)
+    assert {path.relative_to(restored).as_posix(): path.read_bytes()
+            for path in restored.rglob("*") if path.is_file()} == selected
+
+
+def test_pinned_full_tree_preserves_legacy_transport_format(tmp_path: Path, tree: Path) -> None:
+    pins = {path.relative_to(tree).as_posix(): sha256(path.read_bytes()).hexdigest()
+            for path in tree.rglob("*") if path.is_file()}
+    ordinary, pinned = tmp_path / "ordinary", tmp_path / "pinned"
+    assert pack_pinned_transport([PinnedTransportTree(tree, "", pins)], pinned, limits=_LIMITS) == pack_transport(
+        tree, ordinary, limits=_LIMITS,
+    )
+    assert _manifest(ordinary) == _manifest(pinned)
+
+
+@pytest.mark.parametrize(("relative", "prefix"), [
+    ("../COMPLETE", "capture"), ("COMPLETE", "../capture"), ("capture/events.jsonl", "NUL"),
+    ("capture/events.jsonl", "capture//bad"), ("INCOMPLETE", ""),
+])
+def test_pinned_paths_are_validated_before_output(tmp_path: Path, tree: Path, relative: str, prefix: str) -> None:
+    destination = tmp_path / "pinned"
+    with pytest.raises(IllmError):
+        pack_pinned_transport([PinnedTransportTree(tree, prefix, {relative: "a" * 64})], destination, limits=_LIMITS)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize(("first", "second", "message"), [
+    ("capture", "capture", "duplicated"), ("capture", "CAPTURE", "case aliases"),
+    ("", "COMPLETE", "both a file and a directory"),
+])
+def test_pinned_tree_collisions_fail_before_output(
+    tmp_path: Path, tree: Path, first: str, second: str, message: str,
+) -> None:
+    destination = tmp_path / "pinned"
+    pins = {"COMPLETE": sha256((tree / "COMPLETE").read_bytes()).hexdigest()}
+    with pytest.raises(IllmError, match=message):
+        pack_pinned_transport([PinnedTransportTree(tree, first, pins), PinnedTransportTree(tree, second, pins)],
+                              destination, limits=_LIMITS)
+    assert not destination.exists()
+
+
+def test_pinned_tree_rejects_output_overlap_with_any_source(tmp_path: Path, tree: Path) -> None:
+    second = tmp_path / "second"
+    second.mkdir()
+    (second / "COMPLETE").write_bytes(b"other")
+    trees = [
+        PinnedTransportTree(tree, "first", {"COMPLETE": sha256((tree / "COMPLETE").read_bytes()).hexdigest()}),
+        PinnedTransportTree(second, "second", {"COMPLETE": sha256(b"other").hexdigest()}),
+    ]
+    destination = second / "pinned"
+    with pytest.raises(IllmError, match="fresh and disjoint"):
+        pack_pinned_transport(trees, destination, limits=_LIMITS)
+    assert not destination.exists()
+
+
+def test_pinned_tree_rejects_directory_link_aliases_before_output(tmp_path: Path, tree: Path) -> None:
+    alias = tmp_path / "source-alias"
+    try:
+        alias.symlink_to(tree, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable on test volume")
+    pins = {"COMPLETE": sha256((tree / "COMPLETE").read_bytes()).hexdigest()}
+    with pytest.raises(ValueError, match="link or reparse point"):
+        pack_pinned_transport([PinnedTransportTree(alias, "profile", pins)], tmp_path / "pinned", limits=_LIMITS)
+    with pytest.raises(ValueError, match="link or reparse point"):
+        pack_pinned_transport([PinnedTransportTree(tree, "profile", pins)], alias / "pinned", limits=_LIMITS)
+    assert not (tmp_path / "pinned").exists()
+    assert not (tree / "pinned").exists()
+
+
+def test_pinned_tree_rejects_selected_hardlink_before_output(tmp_path: Path, tree: Path) -> None:
+    selected = tree / "COMPLETE"
+    try:
+        os.link(selected, tmp_path / "alias")
+    except OSError:
+        pytest.skip("hard links unavailable on test volume")
+    destination = tmp_path / "pinned"
+    with pytest.raises(ValueError, match="hard-link"):
+        pack_pinned_transport([PinnedTransportTree(tree, "profile", {"COMPLETE": "a" * 64})],
+                              destination, limits=_LIMITS)
+    assert not destination.exists()
+
+
+def test_pinned_tree_refuses_declared_count_extent_and_bad_pin_before_output(
+    tmp_path: Path, tree: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    destination = tmp_path / "pinned"
+    pins = {"capture/events.jsonl": sha256((tree / "capture/events.jsonl").read_bytes()).hexdigest()}
+    trees = [PinnedTransportTree(tree, "first", pins), PinnedTransportTree(tree, "second", pins)]
+    with pytest.raises(IllmError, match="expanded-byte limit"):
+        pack_pinned_transport(trees, destination, limits=TransportLimits(1500, 4096, 64))
+    with pytest.raises(IllmError, match="lowercase SHA-256"):
+        pack_pinned_transport([PinnedTransportTree(tree, "profile", {"COMPLETE": "A" * 64})],
+                              destination, limits=_LIMITS)
+    monkeypatch.setattr(transport, "_MAX_FILES", 2)
+    with pytest.raises(IllmError, match="file limit"):
+        pack_pinned_transport([trees[0], PinnedTransportTree(tree, "second", {**pins, "COMPLETE": "a" * 64})],
+                              destination, limits=_LIMITS)
+    assert not destination.exists()
+
+
+def test_pinned_input_digest_mismatch_keeps_incomplete_marker(tmp_path: Path, tree: Path) -> None:
+    destination = tmp_path / "pinned"
+    selected = tree / "COMPLETE"
+    original = selected.read_bytes()
+    with pytest.raises(IllmError, match="input bytes differ from the supplied pin"):
+        pack_pinned_transport([PinnedTransportTree(tree, "profile", {"COMPLETE": "a" * 64})],
+                              destination, limits=_LIMITS)
+    assert (destination / "INCOMPLETE").is_file()
+    assert not (destination / "manifest.json").exists()
+    assert selected.read_bytes() == original

@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -51,6 +51,22 @@ class TransportLimits:
                 or type(self.max_packed_bytes) is not int or self.max_packed_bytes < 1
                 or type(self.part_bytes) is not int or not 1 <= self.part_bytes <= _MAX_PART_BYTES):
             _fail("transport byte limits must be bounded integers")
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedTransportTree:
+    """Verified source-relative byte pins placed under one portable prefix."""
+
+    source: Path
+    prefix: str
+    files: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _PackInput:
+    path: Path
+    info: os.stat_result
+    sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,16 +207,16 @@ def _part_name(file_index: int, part_index: int) -> str:
     return f"{file_index:04x}-{part_index:04x}.part"
 
 
-def pack_transport(source: Path, destination: Path, *, limits: TransportLimits) -> str:
-    """Write under a trusted parent and return the SHA-256 of the manifest bytes."""
-    source, destination = _roots(source, destination)
-    before = _snapshot(source, limits.max_expanded_bytes)
+def _pack_inputs(
+    inputs: Mapping[str, _PackInput], destination: Path, limits: TransportLimits,
+    *, verify_after: Callable[[], None] | None = None,
+) -> str:
     marker, marker_identity = _begin(destination)
     parts = destination / "parts"
     parts.mkdir()
     members: list[dict[str, object]] = []
     packed = part_count = 0
-    for file_index, name in enumerate(sorted(before)):
+    for file_index, (name, member) in enumerate(sorted(inputs.items())):
         def open_part(index: int) -> BinaryIO:
             nonlocal part_count
             part_count += 1
@@ -208,18 +224,19 @@ def pack_transport(source: Path, destination: Path, *, limits: TransportLimits) 
                 _fail("transport exceeds its part count limit")
             return cast(BinaryIO, _plain(parts / _part_name(file_index, index)).open("xb"))
 
-        with _read_file(source / name, before[name]) as stream:
+        with _read_file(member.path, member.info) as stream:
             evidence = encode_gzip_parts(stream, open_part, part_limit=limits.part_bytes,
-                                         raw_limit=before[name].st_size, packed_limit=limits.max_packed_bytes - packed)
-        if evidence.decoded.size != before[name].st_size:
+                                         raw_limit=member.info.st_size, packed_limit=limits.max_packed_bytes - packed)
+        if evidence.decoded.size != member.info.st_size:
             _fail("transport input length changed during packing")
+        if member.sha256 is not None and evidence.decoded.sha256 != member.sha256:
+            _fail(f"transport input bytes differ from the supplied pin: {name}")
         packed += sum(part.size for part in evidence.parts)
         members.append({"path": name, "decoded": asdict(evidence.decoded),
                         "parts": [asdict(part) for part in evidence.parts]})
 
-    after = _snapshot(source, limits.max_expanded_bytes)
-    if before.keys() != after.keys() or any(_stat_identity(before[name]) != _stat_identity(after[name]) for name in before):
-        _fail("transport source tree changed during packing")
+    if verify_after is not None:
+        verify_after()
     payload = canonical_json_bytes({"schema_version": 1, "kind": _KIND, "part_bytes": limits.part_bytes,
                                     "files": members}) + b"\n"
     if len(payload) > _MAX_MANIFEST_BYTES:
@@ -228,6 +245,52 @@ def pack_transport(source: Path, destination: Path, *, limits: TransportLimits) 
         stream.write(payload)
     _finish(marker, marker_identity)
     return sha256(payload).hexdigest()
+
+
+def pack_transport(source: Path, destination: Path, *, limits: TransportLimits) -> str:
+    """Write under a trusted parent and return the SHA-256 of the manifest bytes."""
+    source, destination = _roots(source, destination)
+    before = _snapshot(source, limits.max_expanded_bytes)
+
+    def verify_after() -> None:
+        after = _snapshot(source, limits.max_expanded_bytes)
+        if before.keys() != after.keys() or any(
+            _stat_identity(info) != _stat_identity(after[name]) for name, info in before.items()
+        ):
+            _fail("transport source tree changed during packing")
+
+    inputs = {name: _PackInput(source / name, info) for name, info in before.items()}
+    return _pack_inputs(inputs, destination, limits, verify_after=verify_after)
+
+
+def pack_pinned_transport(
+    trees: Sequence[PinnedTransportTree], destination: Path, *, limits: TransportLimits,
+) -> str:
+    """Pack only pinned files from verified trees, with no intermediate copy."""
+    if not 1 <= len(trees) <= _MAX_FILES:
+        _fail("transport requires a bounded set of pinned trees")
+    inputs: dict[str, _PackInput] = {}
+    expanded = 0
+    for tree in trees:
+        source, destination = _roots(tree.source, destination)
+        if not isinstance(tree.files, Mapping) or not 1 <= len(tree.files) <= _MAX_FILES - len(inputs):
+            _fail("transport pinned tree exceeds its file limit or is empty")
+        prefix = "" if tree.prefix == "" else _member_path(tree.prefix) + "/"
+        for relative, pin in tree.files.items():
+            relative = _relative(relative)
+            name = _member_path(prefix + relative)
+            if name in inputs:
+                _fail("transport member paths are duplicated")
+            if not isinstance(pin, str) or not _SHA256.fullmatch(pin):
+                _fail("transport pinned tree requires lowercase SHA-256 file pins")
+            path = source / relative
+            info = _regular(path)
+            expanded += info.st_size
+            if expanded > limits.max_expanded_bytes:
+                _fail("transport pinned trees exceed the expanded-byte limit")
+            inputs[name] = _PackInput(path, info, pin)
+    _check_names(tuple(inputs))
+    return _pack_inputs(inputs, destination, limits)
 
 
 def _identity(value: object, *, minimum: int, maximum: int) -> ByteIdentity:

@@ -16,7 +16,7 @@ import stat
 from typing import Any, Mapping, NoReturn, Sequence, cast
 import uuid
 
-from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
+from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_file, sha256_json
 from illm.capture.bundle import CaptureBundle
 from illm.capture.dispatch import open_capture
 from illm.capture.policy_streaming import PolicyStreamingCaptureBundle
@@ -26,7 +26,7 @@ from illm.domain.errors import ErrorCode, IllmError
 from illm.domain.streaming_events import StreamingEventKind as K
 from illm.numerical_policy import candidate_policy, legacy_policy
 from illm.policy_capture_contract import PROTOCOL_SHA256, validate_execution_binding
-from illm.reference_qualification import _fs, _object, _signed, _verify_source, _verify_toolchain
+from illm.reference_qualification import _digest, _fs, _object, _signed, _verify_source, _verify_toolchain
 from illm.reference_release import verify_reference_release_bundle
 from illm.stateful_qualification import _verify_v02_source
 
@@ -176,6 +176,8 @@ OLD_RUNTIME_FIELDS = frozenset({
 })
 
 MAX_BYTES = 256 * 1024 * 1024
+_MAX_SEAL_JSON_BYTES = 4 * 1024 * 1024
+_NON_MEMBER_NAMES = frozenset({"rollback-report.json", "checksums.json", "complete", "incomplete", "local-only"})
 
 
 def _fail(message: str) -> NoReturn:
@@ -270,6 +272,49 @@ def portable_stateful_policy_rollback_inventory(root: Path) -> dict[str, str]:
         if name not in {"checksums.json", "COMPLETE", "INCOMPLETE"}:
             result[name] = sha256_file(path)
     return dict(sorted(result.items()))
+
+
+def _portable_rollback_member_pins(root: Path, report: Mapping[str, Any]) -> dict[str, str]:
+    """Project exact transport pins from an already verified rollback report."""
+    from illm.stateful_policy_release_documents import _read_bounded
+
+    _signed(report, "report_digest")
+    files = report.get("files")
+    if not isinstance(files, dict) or not files:
+        _fail("policy rollback report lacks its verified file inventory")
+    pins: dict[str, str] = {}
+    directories: set[str] = set()
+    folded: set[str] = set()
+    for value, digest in files.items():
+        name = _relative(value)
+        parts = PurePosixPath(name).parts
+        if not parts or parts[0].casefold() in _NON_MEMBER_NAMES or "\x00" in name or not _digest(digest):
+            _fail("policy rollback report contains an invalid portable member pin")
+        for depth in range(1, len(parts)):
+            directory = "/".join(parts[:depth])
+            if directory not in directories:
+                _claim_casefold(directory, folded)
+                directories.add(directory)
+        _claim_casefold(name, folded)
+        pins[name] = cast(str, digest)
+
+    report_path = root / "rollback-report.json"
+    report_raw = _read_bounded(report_path, _MAX_SEAL_JSON_BYTES, label="policy rollback seal")
+    if not _same(_object(report_path, read_bytes=lambda _: report_raw), dict(report)):
+        _fail("policy rollback seal report differs from the verified report")
+    pins["rollback-report.json"] = sha256_bytes(report_raw)
+
+    checksums_path = root / "checksums.json"
+    checksums_raw = _read_bounded(checksums_path, _MAX_SEAL_JSON_BYTES, label="policy rollback seal")
+    if _object(checksums_path, read_bytes=lambda _: checksums_raw) != pins:
+        _fail("policy rollback seal checksums differ from the verified inventory")
+    pins["checksums.json"] = sha256_bytes(checksums_raw)
+
+    complete = (report["report_digest"] + "\n").encode("ascii")
+    if _read_bounded(root / "COMPLETE", len(complete), label="policy rollback seal") != complete:
+        _fail("policy rollback seal completion marker differs from the verified report")
+    pins["COMPLETE"] = sha256_bytes(complete)
+    return dict(sorted(pins.items()))
 
 
 def _last_json(path: Path) -> dict[str, Any]:

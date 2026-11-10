@@ -27,6 +27,7 @@ from illm.stateful_policy_rollback import verify_stateful_policy_rollback
 REPORT_KIND = "illm-v02-policy-cpu-prerequisites-v1"
 CPU_PROFILE_ORDER = ("state-machine-cpu-v1", "clean-room-release-v1")
 _SOURCE_FIELDS = frozenset({"project_root_digest", "bootstrap_digest", "base_lock_digest"})
+_VerifiedProfile = tuple[Path, Mapping[str, Any], Mapping[str, Any]]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -39,6 +40,18 @@ def verify_policy_cpu_prerequisites(
     expected_source_identity: Mapping[str, str], include_release_artifacts: bool = False,
 ) -> dict[str, Any]:
     """Recompute CPU and rollback facts and optionally derive release references."""
+    result, _, _ = _verify_policy_cpu_prerequisites(
+        windows_profile=windows_profile, linux_profile=linux_profile, rollback=rollback,
+        expected_source_identity=expected_source_identity, include_release_artifacts=include_release_artifacts,
+    )
+    return result
+
+
+def _verify_policy_cpu_prerequisites(
+    *, windows_profile: Path, linux_profile: Path, rollback: Path,
+    expected_source_identity: Mapping[str, str], include_release_artifacts: bool,
+) -> tuple[dict[str, Any], dict[str, _VerifiedProfile], tuple[Path, dict[str, Any]]]:
+    """Keep verified member inventories in memory for the release packer."""
     _require(type(include_release_artifacts) is bool, "release artifact selection must be a boolean")
     expected = dict(expected_source_identity)
     _require(set(expected) == _SOURCE_FIELDS and all(
@@ -49,7 +62,7 @@ def verify_policy_cpu_prerequisites(
     _require(all(not left.is_relative_to(right) for i, left in enumerate(roots)
                  for j, right in enumerate(roots) if i != j), "component roots must be separate")
     records: list[dict[str, Any]] = []
-    verified_profiles: dict[str, tuple[Path, Mapping[str, Any], Mapping[str, Any]]] = {}
+    verified_profiles: dict[str, _VerifiedProfile] = {}
     for profile_id, path in zip(CPU_PROFILE_ORDER, roots[:2], strict=True):
         profile, index = verify_policy_stateful_profile_evidence(path, expected_source_identity=expected)
         _require(profile["profile_id"] == profile_id and index["runtime_profile_id"] == POLICY_PROFILE_RUNTIME_IDS[profile_id],
@@ -111,4 +124,4 @@ def verify_policy_cpu_prerequisites(
             verified_profiles, rollback_root=roots[2], rollback_report=report,
         )
     result["report_digest"] = sha256_json(result)
-    return result
+    return result, verified_profiles, (roots[2], report)

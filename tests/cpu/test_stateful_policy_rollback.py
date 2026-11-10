@@ -524,6 +524,80 @@ def test_inventory_skips_only_local_work_and_rejects_empty_evidence_directory(tm
         rollback.portable_stateful_policy_rollback_inventory(tmp_path)
 
 
+@pytest.fixture
+def portable_seal(tmp_path: Path) -> dict[str, Any]:
+    # Only seals are materialized. Member bytes are checked by the transport writer.
+    report: dict[str, Any] = {"files": {"captures/fact.json": "a" * 64, "old-release-bundle/COMPLETE": "b" * 64}}
+    report["report_digest"] = sha256_json(report)
+    report_path = tmp_path / "rollback-report.json"
+    report_path.write_bytes(json.dumps(report, indent=2).encode("utf-8") + b"\n")
+    _write(tmp_path / "checksums.json", {**report["files"], "rollback-report.json": sha256_file(report_path)})
+    (tmp_path / "COMPLETE").write_bytes((report["report_digest"] + "\n").encode("ascii"))
+    return report
+
+
+def test_portable_member_pins_cover_exact_seal_bytes_without_reading_members(
+    tmp_path: Path, portable_seal: dict[str, Any],
+) -> None:
+    (tmp_path / "local-only").mkdir()
+    (tmp_path / "local-only/private.bin").write_bytes(b"not portable")
+    pins = rollback._portable_rollback_member_pins(tmp_path, portable_seal)
+    assert pins == {
+        **portable_seal["files"],
+        **{name: sha256_file(tmp_path / name) for name in ("rollback-report.json", "checksums.json", "COMPLETE")},
+    }
+
+
+@pytest.mark.parametrize(("name", "message"), [
+    ("../outside.json", "escapes"),
+    (".", "invalid portable member"),
+    ("captures/CON.txt", "escapes"),
+    ("LOCAL-ONLY/private.bin", "invalid portable member"),
+    ("complete", "invalid portable member"),
+    ("rollback-report.json/extra", "invalid portable member"),
+    ("captures", "case-colliding"),
+    ("CAPTURES/another.json", "case-colliding"),
+    ("captures/FACT.json", "case-colliding"),
+])
+def test_portable_member_pins_reject_path_conflicts_before_opening_seals(
+    tmp_path: Path, name: str, message: str,
+) -> None:
+    report: dict[str, Any] = {"files": {"captures/fact.json": "a" * 64, name: "b" * 64}}
+    report["report_digest"] = sha256_json(report)
+    with pytest.raises(IllmError, match=message):
+        rollback._portable_rollback_member_pins(tmp_path, report)
+
+
+@pytest.mark.parametrize(("seal", "message"), [
+    ("rollback-report.json", "seal report differs"),
+    ("checksums.json", "seal checksums differ"),
+    ("COMPLETE", "seal completion marker differs"),
+])
+def test_portable_member_pins_reject_inconsistent_seals(
+    tmp_path: Path, portable_seal: dict[str, Any], seal: str, message: str,
+) -> None:
+    path = tmp_path / seal
+    if seal == "rollback-report.json":
+        altered: dict[str, Any] = {"files": {**portable_seal["files"], "captures/extra.json": "c" * 64}}
+        altered["report_digest"] = sha256_json(altered)
+        _write(path, altered)
+    elif seal == "checksums.json":
+        checksums = json.loads(path.read_bytes())
+        checksums["captures/extra.json"] = "c" * 64
+        _write(path, checksums)
+    else:
+        path.write_bytes(b"0" * 64 + b"\n")
+    with pytest.raises(IllmError, match=message):
+        rollback._portable_rollback_member_pins(tmp_path, portable_seal)
+
+
+def test_portable_member_pins_reject_unverified_report_digest(
+    tmp_path: Path, portable_seal: dict[str, Any],
+) -> None:
+    with pytest.raises(IllmError, match="report_digest mismatch"):
+        rollback._portable_rollback_member_pins(tmp_path, {**portable_seal, "report_digest": "0" * 64})
+
+
 def test_inventory_rejects_hardlinked_artifacts(tmp_path: Path) -> None:
     original = tmp_path / "fact.json"
     alias = tmp_path / "alias.json"
