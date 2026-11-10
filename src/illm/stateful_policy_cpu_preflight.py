@@ -36,9 +36,10 @@ def _require(condition: bool, message: str) -> None:
 
 def verify_policy_cpu_prerequisites(
     *, windows_profile: Path, linux_profile: Path, rollback: Path,
-    expected_source_identity: Mapping[str, str],
+    expected_source_identity: Mapping[str, str], include_release_artifacts: bool = False,
 ) -> dict[str, Any]:
-    """Recompute both CPU profiles and rollback, then check same-source joins."""
+    """Recompute CPU and rollback facts and optionally derive release references."""
+    _require(type(include_release_artifacts) is bool, "release artifact selection must be a boolean")
     expected = dict(expected_source_identity)
     _require(set(expected) == _SOURCE_FIELDS and all(
         type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
@@ -48,6 +49,7 @@ def verify_policy_cpu_prerequisites(
     _require(all(not left.is_relative_to(right) for i, left in enumerate(roots)
                  for j, right in enumerate(roots) if i != j), "component roots must be separate")
     records: list[dict[str, Any]] = []
+    verified_profiles: dict[str, tuple[Path, Mapping[str, Any], Mapping[str, Any]]] = {}
     for profile_id, path in zip(CPU_PROFILE_ORDER, roots[:2], strict=True):
         profile, index = verify_policy_stateful_profile_evidence(path, expected_source_identity=expected)
         _require(profile["profile_id"] == profile_id and index["runtime_profile_id"] == POLICY_PROFILE_RUNTIME_IDS[profile_id],
@@ -61,6 +63,8 @@ def verify_policy_cpu_prerequisites(
                  and profile["gpu_qualification_granted"] is False
                  and all(profile[axis] == "incomplete" and profile["cpu_results"][axis] == "pass"
                          for axis in REQUIRED_RESULT_AXES), "profile changes the scoped CPU/global evidence boundary")
+        if include_release_artifacts:
+            verified_profiles[profile_id] = (path, profile, index)
         records.append({
             "profile_id": profile_id, "runtime_profile_id": index["runtime_profile_id"],
             "profile_digest": profile["profile_digest"], "evidence_digest": profile["evidence_digest"],
@@ -100,5 +104,11 @@ def verify_policy_cpu_prerequisites(
         "gpu_qualification_granted": False, "release_candidate_created": False,
         **{axis: "incomplete" for axis in REQUIRED_RESULT_AXES},
     }
+    if include_release_artifacts:
+        from illm.stateful_policy_cpu_release_artifacts import _derive_policy_cpu_release_artifacts
+
+        result["release_artifacts"] = _derive_policy_cpu_release_artifacts(
+            verified_profiles, rollback_report_digest=report["report_digest"],
+        )
     result["report_digest"] = sha256_json(result)
     return result

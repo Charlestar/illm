@@ -18,6 +18,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--windows-profile", type=Path, required=True)
     parser.add_argument("--linux-profile", type=Path, required=True)
     parser.add_argument("--rollback", type=Path, required=True)
+    parser.add_argument("--include-release-artifacts", action="store_true",
+                        help="Project capture and test references from the verified CPU inputs.")
     args = parser.parse_args(argv)
     project = Path(__file__).resolve().parents[1]
     try:
@@ -25,6 +27,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             windows_profile=args.windows_profile, linux_profile=args.linux_profile, rollback=args.rollback,
             expected_source_identity={"project_root_digest": project_digest(project),
                                       "bootstrap_digest": bootstrap_digest(project), "base_lock_digest": lock_digest(project)},
+            include_release_artifacts=args.include_release_artifacts,
         )
         print(json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False))
         return 0

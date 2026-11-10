@@ -68,9 +68,39 @@ def test_cpu_prerequisites_keep_global_axes_incomplete_and_do_not_create_release
     assert all(result[axis] == "incomplete" for axis in REQUIRED_RESULT_AXES)
     assert result["gpu_qualification_granted"] is result["global_qualification_granted"] is False
     assert result["release_candidate_created"] is False
+    assert "release_artifacts" not in result
     assert result["rollback"]["candidate_capture_manifest_digest"] == "its-own-candidate-c"
     assert result["report_digest"] == sha256_json({key: value for key, value in result.items() if key != "report_digest"})
     assert not any(kwargs[key].exists() for key in ("windows_profile", "linux_profile", "rollback"))
+
+
+def test_release_artifacts_use_verified_profile_indexes_and_rollback(
+    joins: tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from illm import stateful_policy_cpu_release_artifacts as artifacts
+
+    kwargs, profiles, rollback = joins
+    projected = {"scope": "cpu-release-artifacts-only", "artifacts_digest": "a" * 64}
+
+    def derive(evidence: dict[str, Any], *, rollback_report_digest: str) -> dict[str, Any]:
+        assert rollback_report_digest == rollback["report_digest"]
+        assert evidence == {
+            profile_id: (kwargs[role], profile, {"runtime_profile_id": POLICY_PROFILE_RUNTIME_IDS[profile_id]})
+            for profile_id, role, profile in zip(
+                preflight.CPU_PROFILE_ORDER, ("windows_profile", "linux_profile"), profiles, strict=True,
+            )
+        }
+        return projected
+
+    monkeypatch.setattr(artifacts, "_derive_policy_cpu_release_artifacts", derive)
+    default = preflight.verify_policy_cpu_prerequisites(**kwargs)
+    checked = preflight.verify_policy_cpu_prerequisites(**kwargs, include_release_artifacts=True)
+    assert checked["release_artifacts"] == projected
+    assert checked["report_digest"] == sha256_json({key: value for key, value in checked.items() if key != "report_digest"})
+    assert {key: value for key, value in checked.items() if key not in {"release_artifacts", "report_digest"}} == {
+        key: value for key, value in default.items() if key != "report_digest"
+    }
+    assert checked["release_candidate_created"] is checked["global_qualification_granted"] is False
 
 
 @pytest.mark.parametrize("field,value,reason", [

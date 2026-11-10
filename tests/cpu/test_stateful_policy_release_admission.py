@@ -74,7 +74,8 @@ def evidence(
 
     cpu_calls: list[dict[str, Any]] = []
     cpu_report = {"scope": "cpu-prerequisites-only", "status": "pass", "source_identity": identity,
-                  "release_candidate_created": False, "global_qualification_granted": False, "gpu_qualification_granted": False}
+                  "release_candidate_created": False, "global_qualification_granted": False, "gpu_qualification_granted": False,
+                  "release_artifacts": {"scope": "cpu-release-artifacts-only", "artifacts_digest": "a" * 64}}
     cpu_report["report_digest"] = sha256_json(cpu_report)
 
     def source_provenance(root: Path) -> dict[str, Any]:
@@ -85,6 +86,7 @@ def evidence(
         for name in ("windows_profile", "linux_profile", "rollback"):
             assert kwargs[name].samefile(inputs[name])
         assert kwargs["expected_source_identity"] == identity
+        assert kwargs["include_release_artifacts"] is True
         cpu_calls.append(kwargs)
         return cpu_report
 

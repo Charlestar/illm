@@ -135,6 +135,7 @@ def evaluate_policy_release_admission(
     else:
         checked = verify_policy_cpu_prerequisites(
             windows_profile=roots[0], linux_profile=roots[1], rollback=roots[2], expected_source_identity=expected,
+            include_release_artifacts=True,
         )
         cpu = {"status": "verified", "report_digest": checked["report_digest"], "facts": checked}
 
