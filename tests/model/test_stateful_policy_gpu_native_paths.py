@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ from safetensors.torch import load_file
 from illm.canonical import sha256_bytes, sha256_json
 from illm.model.loader import build_weight_manifest, resolve_model
 from illm.model.reference import load_reference
+from illm.model.spec import ModelError
 from illm.policy_cpu_numerical_contract import tensor_id
 from illm.policy_tensor_evidence import EvidenceTensor, TensorPack, TensorPackWriter
 from illm.sampling import SamplingSpec
@@ -36,8 +38,7 @@ def _finish(writer: TensorPackWriter, root: Path) -> TensorPack:
     return TensorPack.open_native(root, expected_manifest_sha256=sha256_bytes((root / "manifest.json").read_bytes()))
 
 
-@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
-def test_native_paths_keep_actual_mask_routing_and_full_step_logits(tmp_path: Path, dtype: str) -> None:
+def _run_native_test(test: str, *args: str) -> None:
     # Pytest's other model modules can import the candidate during collection.
     # A/D must exercise the same fresh-process isolation required of the worker.
     code = """
@@ -48,24 +49,64 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import torch
 
-def reject_cuda(*args, **kwargs):
-    raise AssertionError("CUDA is deferred")
+def reject_cuda(name):
+    def fail(*args, **kwargs):
+        raise AssertionError("CUDA is deferred: " + name)
+    return fail
 
 torch.cuda.is_available = lambda: False
 torch.cuda.device_count = lambda: 0
 for name in ("init", "_lazy_init", "current_device", "get_device_capability", "get_device_properties", "synchronize"):
-    setattr(torch.cuda, name, reject_cuda)
+    setattr(torch.cuda, name, reject_cuda(name))
 torch.set_num_threads(1)
-runpy.run_path(sys.argv[2])["_capture_native_paths"](Path(sys.argv[3]), sys.argv[4])
+runpy.run_path(sys.argv[2])[sys.argv[3]](*sys.argv[4:])
 """
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", code, str(_ROOT / "src"), str(Path(__file__)), str(tmp_path), dtype],
-        cwd=_ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, capture_output=True, text=True, check=False,
+        [sys.executable, "-I", "-B", "-c", code, str(_ROOT / "src"), str(Path(__file__)), test, *args],
+        cwd=_ROOT, env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+        capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stderr
 
 
-def _capture_native_paths(tmp_path: Path, dtype: str) -> None:
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_native_paths_keep_actual_mask_routing_and_full_step_logits(tmp_path: Path, dtype: str) -> None:
+    _run_native_test("_capture_native_paths", str(tmp_path), dtype)
+
+
+def test_finalized_native_oracle_rejects_changed_loaded_storage() -> None:
+    _run_native_test("_reject_changed_loaded_storage")
+
+
+def _reject_changed_loaded_storage() -> None:
+    from transformers import Qwen2ForCausalLM
+
+    source = resolve_model("fixture:tiny-decoder", project_root=_ROOT)
+    manifest = build_weight_manifest(source.weight_paths, source.spec)
+    assert manifest["finalized"]
+    pin = manifest["manifest_digest"]
+    oracle = load_native_oracle(source, device="cpu", expected_weight_manifest_digest=pin)
+    assert oracle.identity["weight_manifest_digest"] == pin
+
+    name = "model.layers.0.input_layernorm.weight"
+    load = Qwen2ForCausalLM.load_state_dict
+
+    def load_with_mutation(model: torch.nn.Module, *args: Any, **kwargs: Any) -> object:
+        result = load(model, *args, **kwargs)
+        with torch.no_grad():
+            model.get_parameter(name)[0].add_(1.0)
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Qwen2ForCausalLM, "load_state_dict", load_with_mutation)
+        with pytest.raises(ModelError, match="materialized storage differs from its authority") as rejected:
+            load_native_oracle(source, device="cpu", expected_weight_manifest_digest=pin)
+    assert rejected.value.code == "INVALID_WEIGHTS"
+    assert rejected.value.field == name
+
+
+def _capture_native_paths(temp_root: str, dtype: str) -> None:
+    tmp_path = Path(temp_root)
     source = resolve_model("fixture:tiny-decoder", project_root=_ROOT)
     spec = replace(source.spec, runtime_dtype=dtype)
     source = replace(source, spec=spec)

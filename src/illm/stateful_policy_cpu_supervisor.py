@@ -32,7 +32,14 @@ _ENTRYPOINT = (
     "runpy.run_module('illm.stateful_policy_cpu_worker', run_name='__main__', alter_sys=True)"
 )
 _OBSERVATION_FIELDS = {
-    "schema_version", "scope", "slot_id", "request_sha256", "worker_pid", "parent_pid", "worker_receipt",
+    "schema_version", "scope", "slot_id", "request_sha256", "worker_pid", "parent_pid", "worker_receipt", "execution",
+}
+_EXECUTION_FIELDS = {
+    "device", "torch_version", "runtime_dtype", "model_spec_id", "weight_manifest_digest", "flags", "native_oracle",
+}
+_CPU_FLAGS = {
+    "cpu_threads": 1, "cpu_autocast": False, "float32_matmul_precision": "highest",
+    "deterministic_algorithms": True, "deterministic_warn_only": False,
 }
 _LOG_LIMIT = 256 * 1024
 
@@ -71,11 +78,50 @@ def _stop_worker(process: subprocess.Popen[bytes]) -> None:
     process.wait(timeout=15)
 
 
-def _read_observation(raw: bytes, *, slot_id: str, pin: str, launch_pid: int) -> dict[str, Any]:
+def _check_execution(value: object, request: CpuWorkerRequest) -> None:
+    if type(value) is not dict or value.keys() != _EXECUTION_FIELDS:
+        raise EvidenceError("CPU worker execution observation fields differ")
+    torch_version = value["torch_version"]
+    if (
+        value["device"] != "cpu" or not isinstance(torch_version, str) or torch_version.split("+", 1)[0] != "2.8.0"
+        or value["runtime_dtype"] != request.runtime_dtype or value["model_spec_id"] != request.model_spec_id
+        or value["weight_manifest_digest"] != request.weight_manifest_digest
+        or canonical_json_bytes(value["flags"]) != canonical_json_bytes(_CPU_FLAGS)
+    ):
+        raise EvidenceError("CPU worker execution identity or flags differ from the launch request")
+    oracle = value["native_oracle"]
+    if request.role != "native":
+        if oracle is not None:
+            raise EvidenceError("candidate CPU worker cannot report a native oracle")
+        return
+    expected = {
+        "implementation": "transformers.models.qwen2.modeling_qwen2.Qwen2ForCausalLM",
+        "transformers_version": "4.57.1", "torch_version": torch_version, "device": "cpu",
+        "attention_implementation": "eager", "use_cache": False, "parameter_storage_dtype": request.runtime_dtype,
+        "rope_inv_freq_dtype": "fp32", "model_spec_id": request.model_spec_id,
+        "weight_manifest_digest": request.weight_manifest_digest,
+    }
+    digests = {"modeling_sha256", "weights_digest", "config_sha256"}
+    if (
+        type(oracle) is not dict or oracle.keys() != {*expected, *digests, "source_shards"}
+        or canonical_json_bytes({key: oracle[key] for key in expected}) != canonical_json_bytes(expected)
+        or any(not _digest(oracle[key]) for key in digests)
+    ):
+        raise EvidenceError("CPU worker native oracle identity differs from the launch request")
+    shards = oracle["source_shards"]
+    if (
+        type(shards) is not list or len(shards) != 1 or type(shards[0]) is not dict
+        or shards[0].keys() != {"shard", "sha256"} or shards[0]["shard"] != "model.safetensors"
+        or not _digest(shards[0]["sha256"])
+    ):
+        raise EvidenceError("CPU worker native oracle source shard identity is invalid")
+
+
+def _read_observation(raw: bytes, *, request: CpuWorkerRequest, pin: str, launch_pid: int) -> dict[str, Any]:
     value = strict_json(raw, label="CPU worker observation")
     if (type(value) is not dict or value.keys() != _OBSERVATION_FIELDS or canonical_json_bytes(value) + b"\n" != raw
-            or type(value["schema_version"]) is not int or value["schema_version"] != 1
-            or value["scope"] != CPU_WORKER_SCOPE or value["slot_id"] != slot_id or value["request_sha256"] != pin
+            or type(value["schema_version"]) is not int or value["schema_version"] != 2
+            or value["scope"] != CPU_WORKER_SCOPE or value["slot_id"] != request.slot_id or value["request_sha256"] != pin
             or type(value["worker_pid"]) is not int or type(value["parent_pid"]) is not int
             or value["worker_pid"] <= 0 or value["worker_pid"] == os.getpid() or type(value["worker_receipt"]) is not dict):
         raise EvidenceError("CPU worker observation does not match its launch request")
@@ -84,6 +130,7 @@ def _read_observation(raw: bytes, *, slot_id: str, pin: str, launch_pid: int) ->
     redirected = sys.platform == "win32" and pid != launch_pid and parent == launch_pid
     if not (direct or redirected):
         raise EvidenceError("CPU worker observation does not match the launched process")
+    _check_execution(value["execution"], request)
     return cast(dict[str, Any], value)
 
 
@@ -114,7 +161,7 @@ def _launch_worker(
     if status != 0:
         raise EvidenceError(f"CPU worker {request.slot_id} exited {status}; see {stderr_path.name}")
     stdout_raw = _read_small_file(stdout_path, _LOG_LIMIT)
-    observation = _read_observation(stdout_raw, slot_id=request.slot_id, pin=pin, launch_pid=process.pid)
+    observation = _read_observation(stdout_raw, request=request, pin=pin, launch_pid=process.pid)
     output = open_cpu_worker_output(request.output, expected_slot_id=request.slot_id, receipt=observation["worker_receipt"])
     record = {
         **observation, "launch_pid": process.pid, "started_monotonic_ns": started, "ended_monotonic_ns": ended,

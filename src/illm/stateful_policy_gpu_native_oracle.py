@@ -193,15 +193,22 @@ def load_native_oracle(source: ModelSource, *, device: str, expected_weight_mani
     if spec.tie_word_embeddings:
         tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"]
     model.load_state_dict(tensors, strict=True)
+    for storage in manifest["storages"]:
+        name = storage["canonical_name"]
+        value = model.get_parameter(name)
+        if value.dtype != dtype or list(value.shape) != storage["shape"]:
+            raise ModelError("INVALID_WEIGHTS", "native oracle loaded parameter has an invalid shape or dtype", field=name)
+        checksum = _storage_sha256(value)
+        if manifest["finalized"]:
+            if checksum != storage["final_storage_checksum"]:
+                raise ModelError("INVALID_WEIGHTS", "native oracle materialized storage differs from its authority", field=name)
+        else:
+            storage["final_storage_checksum"] = checksum
     if not manifest["finalized"]:
-        actual = model.state_dict()
-        for storage in manifest["storages"]:
-            storage["final_storage_checksum"] = _storage_sha256(actual[storage["canonical_name"]])
         manifest["finalized"] = True
         manifest["manifest_digest"] = sha256_json({key: value for key, value in manifest.items() if key != "manifest_digest"})
         if manifest["manifest_digest"] != expected_weight_manifest_digest:
             raise ModelError("INVALID_WEIGHTS", "native oracle converted storage differs from its authority")
-        del actual
     del tensors, shard
 
     target = torch.device(device)

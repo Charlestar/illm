@@ -127,6 +127,8 @@ def _cpu_runtime() -> Iterator[None]:
         raise EvidenceError("CPU worker must start with CUDA hidden and Transformers offline")
     import torch
 
+    if str(torch.__version__).split("+", 1)[0] != "2.8.0":
+        raise EvidenceError("CPU worker requires pinned Torch 2.8.0")
     if sys.byteorder != "little" or getattr(torch.cuda, "_initialized", False):
         raise EvidenceError("CPU worker requires a little-endian process without CUDA initialization")
 
@@ -200,7 +202,31 @@ def _load_oracle(
                                   expected_weight_manifest_digest=weight_pin)
 
 
-def execute_cpu_worker(request: CpuWorkerRequest) -> dict[str, Any]:
+def _execution_observation(
+    reference: ReferenceDecoder, request: CpuWorkerRequest, oracle: NativeOracle | None,
+) -> dict[str, object]:
+    import torch
+
+    return {
+        "device": str(reference.canonical_weight("model.embed_tokens.weight").device),
+        "torch_version": str(torch.__version__),
+        "runtime_dtype": reference.spec.runtime_dtype,
+        "model_spec_id": reference.spec.spec_id,
+        "weight_manifest_digest": request.weight_manifest_digest,
+        "flags": {
+            "cpu_threads": torch.get_num_threads(),
+            "cpu_autocast": torch.is_autocast_enabled("cpu"),
+            "float32_matmul_precision": torch.get_float32_matmul_precision(),
+            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+            "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        },
+        "native_oracle": dict(oracle.identity) if oracle is not None else None,
+    }
+
+
+def execute_cpu_worker(
+    request: CpuWorkerRequest, *, observe_execution: Callable[[dict[str, object]], None] | None = None,
+) -> dict[str, Any]:
     """Run one pinned slot in a fresh offline CPU worker process."""
     if request.slot_id not in _SLOTS:
         raise EvidenceError("unknown CPU worker slot")
@@ -229,6 +255,8 @@ def execute_cpu_worker(request: CpuWorkerRequest) -> dict[str, Any]:
         reference = _checked_reference(source, request.weight_manifest_digest)
         if native:
             oracle = _load_oracle(source, config, request.weight_manifest_digest, scratch_parent=output.parent)
+            if observe_execution is not None:
+                observe_execution(_execution_observation(reference, request, oracle))
             return capture_cpu_worker_packs(
                 output, slot_id=request.slot_id, cases=request.cases, reference=reference,
                 oracle=oracle, b_outputs=request.b_outputs,
@@ -237,6 +265,8 @@ def execute_cpu_worker(request: CpuWorkerRequest) -> dict[str, Any]:
         from illm.numerical_policy import candidate_policy
 
         decoder = PolicyDecoder(reference, candidate_policy(request.runtime_dtype))
+        if observe_execution is not None:
+            observe_execution(_execution_observation(reference, request, None))
         return capture_cpu_worker_packs(
             output, slot_id=request.slot_id, cases=request.cases, decoder=decoder, a_outputs=request.a_outputs,
         )

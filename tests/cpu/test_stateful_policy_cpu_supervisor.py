@@ -98,11 +98,42 @@ _CHILD = dedent(
         "cases_sha256": hashlib.sha256(metadata).hexdigest(),
         "pack_manifest_sha256": dict.fromkeys(components, "a" * 64),
     }
+    native_oracle = {
+        "implementation": "transformers.models.qwen2.modeling_qwen2.Qwen2ForCausalLM",
+        "transformers_version": "4.57.1",
+        "torch_version": "2.8.0+cpu",
+        "modeling_sha256": "b" * 64,
+        "device": "cpu",
+        "attention_implementation": "eager",
+        "use_cache": False,
+        "parameter_storage_dtype": request["runtime_dtype"],
+        "rope_inv_freq_dtype": "fp32",
+        "model_spec_id": request["model_spec_id"],
+        "weight_manifest_digest": request["weight_manifest_digest"],
+        "weights_digest": "c" * 64,
+        "config_sha256": "d" * 64,
+        "source_shards": [{"shard": "model.safetensors", "sha256": "a" * 64}],
+    } if native else None
+    execution = {
+        "device": "cpu", "torch_version": "2.8.0+cpu", "runtime_dtype": request["runtime_dtype"],
+        "model_spec_id": request["model_spec_id"], "weight_manifest_digest": request["weight_manifest_digest"],
+        "flags": {
+            "cpu_threads": 1, "cpu_autocast": False, "float32_matmul_precision": "highest",
+            "deterministic_algorithms": True, "deterministic_warn_only": False,
+        },
+        "native_oracle": native_oracle,
+    }
+    if Path(__file__).with_name("wrong-dtype").exists():
+        execution["runtime_dtype"] = "fp16"
+    if Path(__file__).with_name("wrong-flags").exists():
+        execution["flags"]["cpu_autocast"] = True
+    if Path(__file__).with_name("wrong-oracle").exists():
+        native_oracle["attention_implementation"] = "sdpa"
     worker_pid = os.getppid() if Path(__file__).with_name("wrong-pid").exists() else os.getpid()
     sys.stdout.buffer.write(canonical({
-        "schema_version": 1, "scope": "cpu-development", "slot_id": args.slot,
+        "schema_version": 2, "scope": "cpu-development", "slot_id": args.slot,
         "worker_pid": worker_pid, "parent_pid": os.getppid(),
-        "request_sha256": args.request_sha256, "worker_receipt": worker_receipt,
+        "request_sha256": args.request_sha256, "worker_receipt": worker_receipt, "execution": execution,
     }))
     """
 )
@@ -233,7 +264,15 @@ def test_supervisor_launches_distinct_children_and_binds_history_and_receipts(
         assert stdout["worker_pid"] != os.getpid()
         worker_pids.add(stdout["worker_pid"])
         assert stdout["request_sha256"] == sha256_bytes(request_bytes)
+        assert stdout["schema_version"] == 2
         assert report["slots"][slot_id]["worker_receipt"] == stdout["worker_receipt"]
+        assert report["slots"][slot_id]["execution"] == stdout["execution"]
+        assert stdout["execution"]["runtime_dtype"] == request["runtime_dtype"]
+        oracle = stdout["execution"]["native_oracle"]
+        if request["role"] == "native":
+            assert oracle["attention_implementation"] == "eager"
+        else:
+            assert oracle is None
         assert (output / "workers" / slot_id / "cases.json").is_file()
         if slot_id == _SLOTS[1]:
             assert request["a_outputs"] == _OBSERVED_A
@@ -268,6 +307,25 @@ def test_supervisor_refuses_child_receipt_with_forged_pid(
     assert {item.name for item in (output / "launches").iterdir()} == {_SLOTS[0]}
     first_stdout = json.loads((output / "launches" / _SLOTS[0] / "stdout.json").read_bytes())
     assert first_stdout["worker_pid"] == first_stdout["parent_pid"]
+
+
+@pytest.mark.parametrize("mutation", ["wrong-dtype", "wrong-flags", "wrong-oracle"])
+def test_supervisor_refuses_altered_execution_before_opening_worker_pack(
+    tmp_path: Path, fake_worker_source: Path, monkeypatch: pytest.MonkeyPatch, mutation: str,
+) -> None:
+    from illm import stateful_policy_cpu_supervisor as supervisor
+
+    def unexpected_open(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("the supervisor opened the worker pack before validating execution")
+
+    monkeypatch.setattr(supervisor, "open_cpu_worker_output", unexpected_open)
+    output = tmp_path / "supervision"
+    (fake_worker_source / mutation).touch()
+    with pytest.raises(EvidenceError, match=r"CPU worker (execution|native oracle)"):
+        _run(output)
+    assert (output / "INCOMPLETE").is_file()
+    assert not (output / "supervisor.json").exists()
+    assert {item.name for item in (output / "launches").iterdir()} == {_SLOTS[0]}
 
 
 def _assert_worker_stopped(pid: int) -> None:

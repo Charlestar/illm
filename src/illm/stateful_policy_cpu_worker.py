@@ -25,14 +25,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         request = load_cpu_worker_request(args.request, expected_sha256=args.request_sha256, expected_slot_id=args.slot)
         from illm.stateful_policy_cpu_worker_execution import execute_cpu_worker
 
-        receipt = execute_cpu_worker(request)
+        execution: dict[str, object] = {}
+        receipt = execute_cpu_worker(request, observe_execution=execution.update)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         print(f"CPU_WORKER_FAILED: {exc}", file=sys.stderr)
         return 2
 
     observation = {
-        "schema_version": 1, "scope": CPU_WORKER_SCOPE, "slot_id": args.slot, "request_sha256": args.request_sha256,
-        "worker_pid": os.getpid(), "parent_pid": os.getppid(), "worker_receipt": receipt,
+        "schema_version": 2, "scope": CPU_WORKER_SCOPE, "slot_id": args.slot, "request_sha256": args.request_sha256,
+        "worker_pid": os.getpid(), "parent_pid": os.getppid(), "worker_receipt": receipt, "execution": execution,
     }
     sys.stdout.buffer.write(canonical_json_bytes(observation) + b"\n")
     return 0
