@@ -24,6 +24,7 @@ from test_stateful_policy_release_documents import _DocumentsFixture, _ROLES, _s
 
 _ROOT = Path(__file__).resolve().parents[2]
 _GPU_COMMIT = "a" * 40
+_INDIVIDUAL_CPU_INPUTS = ("windows_profile", "linux_profile", "rollback")
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,112 @@ def _assert_no_go(result: dict[str, Any]) -> None:
     assert result["release_candidate_created"] is False
     assert result["gpu_authorized"] is False
     assert result["admission_digest"] == sha256_json({key: value for key, value in result.items() if key != "admission_digest"})
+
+
+@dataclass(frozen=True)
+class _CpuStage:
+    root: Path
+    roots: tuple[Path, Path, Path]
+    inputs: dict[str, Any]
+    calls: list[Path]
+    report: dict[str, Any]
+
+
+@pytest.fixture
+def cpu_stage(evidence: _AdmissionFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _CpuStage:
+    stage_root = tmp_path / "expanded"
+    roots = (stage_root / "windows", stage_root / "linux", stage_root / "rollback")
+    for role, root, header in zip(
+        _INDIVIDUAL_CPU_INPUTS, roots, ("profile-result.json", "profile-result.json", "rollback-report.json"),
+        strict=True,
+    ):
+        root.mkdir(parents=True)
+        (root / header).write_bytes((evidence.inputs[role] / header).read_bytes())
+    inputs = {key: value for key, value in evidence.inputs.items() if key not in _INDIVIDUAL_CPU_INPUTS}
+    inputs["cpu_components_root"] = stage_root
+    calls: list[Path] = []
+    report = {
+        "scope": "cpu-release-components-only", "verification_digest": "b" * 64,
+        "cpu_prerequisites": evidence.cpu_report,
+    }
+
+    def resolve(root: Path) -> tuple[Path, Path, Path]:
+        assert root.samefile(stage_root)
+        return roots
+
+    def verify(root: Path, *, expected_source_identity: dict[str, str]) -> dict[str, Any]:
+        assert root.samefile(stage_root)
+        assert expected_source_identity == evidence.metadata["source_identity"]
+        calls.append(root)
+        return report
+
+    monkeypatch.setattr(admission, "_cpu_release_component_roots", resolve)
+    monkeypatch.setattr(admission, "verify_policy_cpu_release_components", verify)
+    return _CpuStage(stage_root, roots, inputs, calls, report)
+
+
+def test_admission_verifies_expanded_cpu_components_after_source_check(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage,
+) -> None:
+    result = admission.evaluate_policy_release_admission(**cpu_stage.inputs)
+    _assert_no_go(result)
+    assert len(cpu_stage.calls) == 1 and not evidence.cpu_calls
+    assert result["cpu_prerequisites"] == {
+        "status": "verified", "report_digest": evidence.cpu_report["report_digest"], "facts": evidence.cpu_report,
+        "expanded_components": {name: cpu_stage.report[name] for name in ("scope", "verification_digest")},
+    }
+
+
+def test_stale_expanded_cpu_header_skips_full_readback(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage,
+) -> None:
+    path = cpu_stage.roots[1] / "profile-result.json"
+    raw = json.loads(path.read_bytes())
+    raw["source_identity"]["project_root_digest"] = "f" * 64
+    _write_json(path, raw)
+    result = admission.evaluate_policy_release_admission(**cpu_stage.inputs)
+    _assert_no_go(result)
+    assert result["cpu_prerequisites"] == {
+        "status": "source_mismatch", "mismatched_roles": ["clean-room-release-v1"], "report_digest": None,
+    }
+    assert "cpu_prerequisite_source_mismatch" in result["blockers"]
+    assert not cpu_stage.calls and not evidence.cpu_calls
+
+
+@pytest.mark.parametrize(("individual", "expanded"), [
+    ((), False),
+    (("windows_profile", "linux_profile"), False),
+    (("rollback",), True),
+    (_INDIVIDUAL_CPU_INPUTS, True),
+])
+def test_admission_rejects_missing_partial_and_mixed_cpu_inputs(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage, individual: tuple[str, ...], expanded: bool,
+) -> None:
+    inputs = dict(cpu_stage.inputs)
+    if not expanded:
+        del inputs["cpu_components_root"]
+    inputs.update({name: evidence.inputs[name] for name in individual})
+    with pytest.raises(ValueError, match="one expanded CPU components root or all three individual"):
+        admission.evaluate_policy_release_admission(**inputs)
+    assert not cpu_stage.calls and not evidence.cpu_calls
+
+
+@pytest.mark.parametrize(("role", "location"), [
+    ("gpu_profile", "nested"), ("gpu_components_root", "parent"), ("gpu_process_root", "nested"),
+])
+def test_gpu_roots_must_be_disjoint_from_entire_expanded_cpu_stage(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage, tmp_path: Path, role: str, location: str,
+) -> None:
+    offered = cpu_stage.root / "screenshots" / "gpu" if location == "nested" else cpu_stage.root.parent
+    inputs = {**cpu_stage.inputs, role: offered}
+    if role != "gpu_profile":
+        inputs.update(gpu_components_manifest_sha256="a" * 64, gpu_qualification_commit=_GPU_COMMIT)
+    if role == "gpu_process_root":
+        evidence.metadata["project_files"][WORKER_SOURCE_PATH] = "e" * 64
+        inputs.update(gpu_components_root=tmp_path / "gpu", gpu_process_manifest_sha256="b" * 64)
+    with pytest.raises(ValueError, match="expanded CPU components and GPU roots must be separate"):
+        admission.evaluate_policy_release_admission(**inputs)
+    assert not cpu_stage.calls and not evidence.cpu_calls
 
 
 def test_same_source_calls_raw_cpu_reader_and_frozen_docs_still_cannot_seal(evidence: _AdmissionFixture) -> None:
@@ -323,14 +430,19 @@ def _builder() -> ModuleType:
     return module
 
 
+def _admission_cli_args(inputs: dict[str, Any]) -> list[str]:
+    args = ["policy-admission"]
+    for key, value in inputs.items():
+        name = "ledger-sha256" if key == "expected_ledger_sha256" else key.replace("_", "-")
+        args.extend((f"--{name}", str(value)))
+    return args
+
+
 def test_builder_dispatches_explicit_policy_admission_and_returns_no_go_json(
     evidence: _AdmissionFixture, capsys: pytest.CaptureFixture[str],
 ) -> None:
     builder = _builder()
-    args = ["policy-admission"]
-    for key, value in evidence.inputs.items():
-        name = "ledger-sha256" if key == "expected_ledger_sha256" else key.replace("_", "-")
-        args.extend((f"--{name}", str(value)))
+    args = _admission_cli_args(evidence.inputs)
     assert builder.main(args) == 2
     captured = capsys.readouterr()
     assert not captured.err
@@ -345,3 +457,21 @@ def test_builder_dispatches_explicit_policy_admission_and_returns_no_go_json(
     assert builder.main(args) == 1
     captured = capsys.readouterr()
     assert "independent qualification commit pin" in json.loads(captured.err)["error"]
+
+
+def test_builder_dispatches_expanded_cpu_components_and_refuses_mixed_flags(
+    cpu_stage: _CpuStage, capsys: pytest.CaptureFixture[str],
+) -> None:
+    builder = _builder()
+    args = _admission_cli_args(cpu_stage.inputs)
+    assert builder.main(args) == 2
+    captured = capsys.readouterr()
+    assert not captured.err
+    result = json.loads(captured.out)
+    _assert_no_go(result)
+    assert result["cpu_prerequisites"]["expanded_components"]["verification_digest"] == "b" * 64
+
+    assert builder.main([*args, "--rollback", str(cpu_stage.roots[2])]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "one expanded CPU components root or all three individual" in json.loads(captured.err)["error"]

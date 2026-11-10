@@ -19,6 +19,7 @@ from illm.policy_cpu_numerical_contract import NumericalEvidenceError, plain_pat
 from illm.reference_qualification import SOURCE_FIELDS, _digest, _fs, _source_provenance
 from illm.stateful_policy_budget_preflight import evaluate_policy_budget_preflight
 from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER, verify_policy_cpu_prerequisites
+from illm.stateful_policy_cpu_release_transport import _cpu_release_component_roots, verify_policy_cpu_release_components
 from illm.stateful_policy_gate_contract import (
     APPROVAL_SHA256, POLICY_GPU_DEFERRED_REASON, POLICY_GPU_PROFILE_ID, PROTOCOL_SHA256,
 )
@@ -78,14 +79,21 @@ def _package_version(source_root: Path, files: Mapping[str, str]) -> str:
 
 
 def evaluate_policy_release_admission(
-    *, source_root: Path, windows_profile: Path, linux_profile: Path, rollback: Path,
-    occupancy_ledger: Path, occupancy_receipts: Path, expected_ledger_sha256: str,
+    *, source_root: Path, occupancy_ledger: Path, occupancy_receipts: Path, expected_ledger_sha256: str,
+    windows_profile: Path | None = None, linux_profile: Path | None = None, rollback: Path | None = None,
+    cpu_components_root: Path | None = None,
     documentation_root: Path | None = None, gpu_profile: Path | None = None,
     gpu_components_root: Path | None = None, gpu_components_manifest_sha256: str | None = None,
     gpu_qualification_commit: str | None = None,
     gpu_process_root: Path | None = None, gpu_process_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read source-bound evidence and explain why policy assembly cannot proceed."""
+    individual_roots = (windows_profile, linux_profile, rollback)
+    _require(
+        all(root is not None for root in individual_roots) if cpu_components_root is None
+        else all(root is None for root in individual_roots),
+        "provide one expanded CPU components root or all three individual CPU and rollback roots",
+    )
     _require((gpu_components_root is None) == (gpu_components_manifest_sha256 is None),
              "GPU components root and external manifest byte pin are both required")
     _require((gpu_components_root is None) == (gpu_qualification_commit is None),
@@ -131,19 +139,34 @@ def evaluate_policy_release_admission(
         occupancy_ledger, occupancy_receipts, expected_ledger_sha256=expected_ledger_sha256,
     )
     history = budget_preflight["history"]
-    roots = (plain_path(_fs(windows_profile)), plain_path(_fs(linux_profile)), plain_path(_fs(rollback)))
+    if cpu_components_root is None:
+        windows, linux, rollback_root = cast(tuple[Path, Path, Path], individual_roots)
+        roots = (plain_path(_fs(windows)), plain_path(_fs(linux)), plain_path(_fs(rollback_root)))
+    else:
+        cpu_components_root = plain_path(_fs(cpu_components_root))
+        for offered in (gpu_profile, gpu_components_root, gpu_process_root):
+            if offered is not None:
+                gpu_root = plain_path(_fs(offered))
+                _require(not gpu_root.is_relative_to(cpu_components_root) and not cpu_components_root.is_relative_to(gpu_root),
+                         "expanded CPU components and GPU roots must be separate")
+        roots = _cpu_release_component_roots(cpu_components_root)
     _require(all(not left.is_relative_to(right) for i, left in enumerate(roots)
                  for j, right in enumerate(roots) if i != j), "CPU and rollback roots must be separate")
     mismatches = _cpu_source_mismatches(roots, expected)
     cpu: dict[str, Any]
     if mismatches:
         cpu = {"status": "source_mismatch", "mismatched_roles": mismatches, "report_digest": None}
-    else:
+    elif cpu_components_root is None:
         checked = verify_policy_cpu_prerequisites(
             windows_profile=roots[0], linux_profile=roots[1], rollback=roots[2], expected_source_identity=expected,
             include_release_artifacts=True,
         )
         cpu = {"status": "verified", "report_digest": checked["report_digest"], "facts": checked}
+    else:
+        stage = verify_policy_cpu_release_components(cpu_components_root, expected_source_identity=expected)
+        checked = stage["cpu_prerequisites"]
+        cpu = {"status": "verified", "report_digest": checked["report_digest"], "facts": checked,
+               "expanded_components": {"scope": stage["scope"], "verification_digest": stage["verification_digest"]}}
 
     # A full profile offer is reserved for the eventual qualification reader.
     gpu = {"profile_id": POLICY_GPU_PROFILE_ID,
@@ -197,7 +220,10 @@ def evaluate_policy_release_admission(
 def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=default_source_root, required=default_source_root is None)
-    for name in ("windows-profile", "linux-profile", "rollback", "occupancy-ledger", "occupancy-receipts"):
+    for name in ("windows-profile", "linux-profile", "rollback"):
+        parser.add_argument(f"--{name}", type=Path, help="Individual evidence path, used with the other two individual paths")
+    parser.add_argument("--cpu-components-root", type=Path, help="Expanded policy-pack-cpu directory")
+    for name in ("occupancy-ledger", "occupancy-receipts"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--ledger-sha256", required=True)
     parser.add_argument("--documentation-root", type=Path)
@@ -212,6 +238,7 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
         result = evaluate_policy_release_admission(
             source_root=args.source_root, windows_profile=args.windows_profile, linux_profile=args.linux_profile,
             rollback=args.rollback, occupancy_ledger=args.occupancy_ledger, occupancy_receipts=args.occupancy_receipts,
+            cpu_components_root=args.cpu_components_root,
             expected_ledger_sha256=args.ledger_sha256, documentation_root=args.documentation_root, gpu_profile=args.gpu_profile,
             gpu_components_root=args.gpu_components, gpu_components_manifest_sha256=args.gpu_components_manifest_sha256,
             gpu_qualification_commit=args.gpu_qualification_commit,

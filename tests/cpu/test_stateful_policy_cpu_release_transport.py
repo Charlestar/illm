@@ -1,4 +1,4 @@
-"""Exercise CPU release packing after verification with synthetic file bytes."""
+"""Exercise CPU release packing and expanded readback with synthetic evidence."""
 
 from __future__ import annotations
 
@@ -166,6 +166,92 @@ def test_pack_and_restore_exact_cpu_release_members(components: _Components) -> 
     assert not (root / "manifest.json").exists() and not (root / "COMPLETE").exists()
     assert (components.rollback / "local-only/cache.txt").read_bytes() == b"excluded\n"
     assert components.pack(components.root / "a")["transport_manifest_sha256"] == report["transport_manifest_sha256"]
+
+
+@pytest.fixture
+def restored_components(
+    components: _Components, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_Components, Path]:
+    archive, restored = components.root / "p", components.root / "o"
+    packed = components.pack(archive)
+    restore_transport(archive, restored, manifest_sha256=packed["transport_manifest_sha256"], limits=_LIMITS)
+    original_verify = transport._verify_policy_cpu_prerequisites
+
+    def verify_restored_prerequisites(
+        *, windows_profile: Path, linux_profile: Path, rollback: Path,
+        expected_source_identity: Mapping[str, str], include_release_artifacts: bool,
+    ) -> tuple[dict[str, Any], dict[str, _Profile], tuple[Path, dict[str, Any]]]:
+        prerequisites, original_profiles, (_, rollback_report) = original_verify(
+            windows_profile=components.windows, linux_profile=components.linux, rollback=components.rollback,
+            expected_source_identity=expected_source_identity, include_release_artifacts=include_release_artifacts,
+        )
+        profiles = {}
+        for role, path in ((PRIMARY, windows_profile), (_CLEANROOM, linux_profile)):
+            assert path.parent.samefile(_fs(restored / components.profile_roots[role]).parent)
+            _, profile, index = original_profiles[role]
+            profiles[role] = (path, profile, index)
+        assert rollback.samefile(_fs(restored / "rollback"))
+        return prerequisites, profiles, (rollback, rollback_report)
+
+    monkeypatch.setattr(transport, "_verify_policy_cpu_prerequisites", verify_restored_prerequisites)
+    return components, restored
+
+
+def test_verifies_restored_cpu_release_members(restored_components: tuple[_Components, Path]) -> None:
+    components, restored = restored_components
+    report = transport.verify_policy_cpu_release_components(restored, expected_source_identity=_SOURCE)
+    assert report["status"] == "pass"
+    assert report["scope"] == "cpu-release-components-only"
+    assert report["source_identity"] == _SOURCE
+    assert report["profile_roots"] == components.profile_roots
+    assert report["capture_roots"] == components.capture_roots
+    assert report["rollback_root"] == "rollback" and report["learning_root"] == "screenshots"
+    assert report["cpu_prerequisites"] == components.prerequisites
+    assert report["member_count"] == len(components.members)
+    assert not any(report[key] for key in (
+        "release_candidate_created", "gpu_qualification_granted", "global_qualification_granted",
+    ))
+    assert report["verification_digest"] == sha256_json({
+        name: value for name, value in report.items() if name != "verification_digest"
+    })
+
+
+@pytest.mark.parametrize("member", [
+    "capture/success/events.jsonl",
+    "capture/incomplete-exporter/INCOMPLETE",
+    "screenshots/request-story.png",
+])
+def test_rejects_changed_alias_bytes(restored_components: tuple[_Components, Path], member: str) -> None:
+    components, restored = restored_components
+    path = _fs(restored / member)
+    original = path.read_bytes()
+    assert original == components.members[member]
+    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    with pytest.raises(NumericalEvidenceError, match="alias"):
+        transport.verify_policy_cpu_release_components(restored, expected_source_identity=_SOURCE)
+
+
+@pytest.mark.parametrize("extra", ["COMPLETE", "rollback/local-only/cache.txt"])
+def test_rejects_extra_expanded_member(restored_components: tuple[_Components, Path], extra: str) -> None:
+    _, restored = restored_components
+    _write_members(restored, {extra: b"unexpected\n"})
+    with pytest.raises(NumericalEvidenceError):
+        transport.verify_policy_cpu_release_components(restored, expected_source_identity=_SOURCE)
+
+
+def test_rejects_missing_expanded_member(restored_components: tuple[_Components, Path]) -> None:
+    _, restored = restored_components
+    _fs(restored / "capture/success/events.jsonl").unlink()
+    with pytest.raises(NumericalEvidenceError):
+        transport.verify_policy_cpu_release_components(restored, expected_source_identity=_SOURCE)
+
+
+def test_rejects_mislocated_profile(restored_components: tuple[_Components, Path]) -> None:
+    components, restored = restored_components
+    original = _fs(restored / components.profile_roots[PRIMARY])
+    original.rename(original.with_name("a" * 64))
+    with pytest.raises(NumericalEvidenceError, match="profile evidence directory differs from its digest"):
+        transport.verify_policy_cpu_release_components(restored, expected_source_identity=_SOURCE)
 
 
 def test_rejects_other_source_before_creating_archive(components: _Components) -> None:

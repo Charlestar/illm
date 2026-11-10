@@ -1,18 +1,23 @@
-"""Stream verified V0.2 CPU release members into a local transport archive."""
+"""Pack and verify the CPU portion of the V0.2 release layout."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from collections.abc import Mapping, Sequence
+from hashlib import file_digest
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from illm.canonical import canonical_json_text, sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError, strict_json
-from illm.release_transport import PinnedTransportTree, TransportLimits, _roots, pack_pinned_transport
-from illm.stateful_policy_cpu_preflight import _verify_policy_cpu_prerequisites
+from illm.reference_qualification import _digest
+from illm.release_transport import (
+    PinnedTransportTree, TransportLimits, _plain, _read_file, _roots, _snapshot, _stat_identity, pack_pinned_transport,
+)
+from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER, _VerifiedProfile, _verify_policy_cpu_prerequisites
 from illm.stateful_policy_gate_contract import REQUIRED_POLICY_CAPTURE_IDS
 from illm.stateful_policy_release_documents import _read_bounded
 from illm.stateful_policy_rollback import _portable_rollback_member_pins
@@ -22,6 +27,7 @@ from illm.streaming_learning import LEARNING_FILES
 
 
 _REPORT_KIND = "illm-v02-policy-cpu-release-transport-v1"
+_VERIFY_KIND = "illm-v02-policy-cpu-release-components-readback-v1"
 _SEAL_BYTE_LIMIT = 4 * 1024**2
 _CAPTURE_FILES = frozenset({"capture-manifest.json", "checksums.json", "events.jsonl"})
 
@@ -60,19 +66,11 @@ def _subtree(
     return PinnedTransportTree(root / source, destination, members)
 
 
-def pack_policy_cpu_release_components(
-    *, windows_profile: Path, linux_profile: Path, rollback: Path, output: Path,
-    expected_source_identity: Mapping[str, str], limits: TransportLimits,
-) -> dict[str, Any]:
-    """Package the CPU portion with its release layout and untouched nested seals."""
-    for root in (windows_profile, linux_profile, rollback):
-        _roots(root, output)
-    prerequisites, profiles, (rollback_root, rollback_report) = _verify_policy_cpu_prerequisites(
-        windows_profile=windows_profile, linux_profile=linux_profile, rollback=rollback,
-        expected_source_identity=expected_source_identity, include_release_artifacts=True,
-    )
+def _release_layout(
+    profiles: Mapping[str, _VerifiedProfile], rollback_root: Path, rollback_report: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[PinnedTransportTree]]:
     profile_roots: dict[str, str] = {}
-    trees = []
+    trees: list[PinnedTransportTree] = []
     for profile_id, (root, profile, index) in sorted(profiles.items()):
         prefix = _profile_root(Path(), profile).as_posix()
         profile_roots[profile_id] = prefix
@@ -88,13 +86,101 @@ def pack_policy_cpu_release_components(
     trees.append(_subtree(primary_root, primary_files, "exercise/captures/required-write-failure",
                           capture_roots["incomplete-exporter"], _CAPTURE_FILES | {"INCOMPLETE"}))
     trees.append(_subtree(primary_root, primary_files, "learning", "screenshots", LEARNING_FILES))
-    manifest_pin = pack_pinned_transport(trees, output, limits=limits)
-    result = {
-        "schema_version": 1, "report_kind": _REPORT_KIND, "scope": "cpu-release-components-only", "status": "pass",
-        "source_identity": prerequisites["source_identity"], "transport_manifest_sha256": manifest_pin,
+    return {
         "member_count": sum(len(tree.files) for tree in trees),
         "profile_roots": profile_roots, "capture_roots": capture_roots,
         "rollback_root": "rollback", "learning_root": "screenshots",
+    }, trees
+
+
+def _require_directories(root: Path, names: set[str]) -> None:
+    directory = _plain(root)
+    _require(directory.is_dir(), f"expanded CPU directory is missing: {root.name}")
+    entries = tuple(islice(directory.iterdir(), len(names) + 1))
+    _require({entry.name for entry in entries} == names and all(_plain(entry).is_dir() for entry in entries),
+             f"expanded CPU directory inventory differs: {root.name}")
+
+
+def _expanded_profile_root(profiles: Path, profile_id: str) -> Path:
+    _require_directories(profiles / profile_id, {"evidence"})
+    evidence = profiles / profile_id / "evidence"
+    entries = tuple(islice(evidence.iterdir(), 2))
+    _require(len(entries) == 1 and _digest(entries[0].name) and _plain(entries[0]).is_dir(),
+             f"expanded profile evidence directory is invalid for {profile_id}")
+    root = entries[0]
+    raw = _read_bounded(root / "profile-result.json", _SEAL_BYTE_LIMIT, label="expanded CPU profile header")
+    profile = strict_json(raw, label="expanded CPU profile header")
+    _require(isinstance(profile, dict) and profile.get("profile_id") == profile_id
+             and profile.get("evidence_digest") == root.name, "profile evidence directory differs from its digest or role")
+    return root
+
+
+def _cpu_release_component_roots(root: Path) -> tuple[Path, Path, Path]:
+    """Locate the three canonical role paths before reading expensive evidence."""
+    root = _plain(root)
+    _require_directories(root, {"qualification", "rollback", "capture", "screenshots"})
+    _require_directories(root / "qualification", {"profiles"})
+    profiles = root / "qualification/profiles"
+    _require_directories(profiles, set(CPU_PROFILE_ORDER))
+    windows_id, linux_id = CPU_PROFILE_ORDER
+    rollback = root / "rollback"
+    _require(not _plain(rollback / "local-only").exists(), "expanded CPU rollback inventory contains local-only")
+    return _expanded_profile_root(profiles, windows_id), _expanded_profile_root(profiles, linux_id), rollback
+
+
+def verify_policy_cpu_release_components(
+    root: Path, *, expected_source_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Re-derive CPU facts and verify all staged copies against their source bytes."""
+    root = _plain(root)
+    windows_profile, linux_profile, rollback = _cpu_release_component_roots(root)
+    # The caller's restore controls expanded bytes. This on-disk census
+    # enforces portable names and inventory limits without rehashing raw tensors.
+    before = _snapshot(root, sys.maxsize)
+    prerequisites, profiles, (rollback_root, rollback_report) = _verify_policy_cpu_prerequisites(
+        windows_profile=windows_profile, linux_profile=linux_profile, rollback=rollback,
+        expected_source_identity=expected_source_identity, include_release_artifacts=True,
+    )
+    layout, trees = _release_layout(profiles, rollback_root, rollback_report)
+    names = {f"{tree.prefix}/{name}" for tree in trees for name in tree.files}
+    _require(before.keys() == names, "expanded CPU member inventory differs")
+    for tree in trees:
+        if tree.prefix.startswith("capture/") or tree.prefix == "screenshots":
+            for name, pin in tree.files.items():
+                path = f"{tree.prefix}/{name}"
+                with _read_file(root / path, before[path]) as stream:
+                    actual = file_digest(stream, "sha256").hexdigest()
+                _require(actual == pin, f"expanded CPU alias bytes differ: {path}")
+
+    after = _snapshot(root, sys.maxsize)
+    _require(before.keys() == after.keys() and all(
+        _stat_identity(info) == _stat_identity(after[name]) for name, info in before.items()
+    ), "expanded CPU members changed during verification")
+    result = {
+        "schema_version": 1, "report_kind": _VERIFY_KIND, "scope": "cpu-release-components-only", "status": "pass",
+        "source_identity": prerequisites["source_identity"], **layout,
+        "cpu_prerequisites": prerequisites,
+        "release_candidate_created": False, "gpu_qualification_granted": False, "global_qualification_granted": False,
+    }
+    return {**result, "verification_digest": sha256_json(result)}
+
+
+def pack_policy_cpu_release_components(
+    *, windows_profile: Path, linux_profile: Path, rollback: Path, output: Path,
+    expected_source_identity: Mapping[str, str], limits: TransportLimits,
+) -> dict[str, Any]:
+    """Package the CPU portion with its release layout and untouched nested seals."""
+    for root in (windows_profile, linux_profile, rollback):
+        _roots(root, output)
+    prerequisites, profiles, (rollback_root, rollback_report) = _verify_policy_cpu_prerequisites(
+        windows_profile=windows_profile, linux_profile=linux_profile, rollback=rollback,
+        expected_source_identity=expected_source_identity, include_release_artifacts=True,
+    )
+    layout, trees = _release_layout(profiles, rollback_root, rollback_report)
+    manifest_pin = pack_pinned_transport(trees, output, limits=limits)
+    result = {
+        "schema_version": 1, "report_kind": _REPORT_KIND, "scope": "cpu-release-components-only", "status": "pass",
+        "source_identity": prerequisites["source_identity"], "transport_manifest_sha256": manifest_pin, **layout,
         "cpu_prerequisites_report_digest": prerequisites["report_digest"],
         "release_artifacts": prerequisites["release_artifacts"],
         "release_candidate_created": False, "gpu_qualification_granted": False, "global_qualification_granted": False,
