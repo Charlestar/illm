@@ -29,7 +29,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 def _git(project: Path, *args: str) -> bytes:
     try:
         return subprocess.check_output(
-            ["git", "--no-optional-locks", *args], cwd=project, stderr=subprocess.PIPE,
+            ["git", "--no-optional-locks", "-c", "core.longpaths=true", *args], cwd=project, stderr=subprocess.PIPE,
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise IllmError(ErrorCode.TOOLCHAIN_MISMATCH, "cannot verify the Git checkout for V0.2 CI") from exc

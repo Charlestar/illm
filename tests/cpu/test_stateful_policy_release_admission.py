@@ -21,6 +21,7 @@ from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, 
 from illm.stateful_policy_rollback import REPORT_KIND as ROLLBACK_KIND, REPORT_SCHEMA_VERSION as ROLLBACK_SCHEMA_VERSION
 from test_stateful_policy_budget_history import _archive, _unknown
 from test_stateful_policy_release_documents import _DocumentsFixture, _ROLES, _seal_provenance, _write_json, documents
+from test_stateful_policy_release_manifest import _header, _seal
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -105,6 +106,31 @@ def _assert_no_go(result: dict[str, Any]) -> None:
     assert result["release_candidate_created"] is False
     assert result["gpu_authorized"] is False
     assert result["admission_digest"] == sha256_json({key: value for key, value in result.items() if key != "admission_digest"})
+
+
+@pytest.fixture
+def release_manifest(evidence: _AdmissionFixture, tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    path = tmp_path / "manifest.json"
+    header = _header()
+    header["source_identity"] = dict(evidence.metadata["source_identity"])
+    header["occupancy_ledger_sha256"] = evidence.inputs["expected_ledger_sha256"]
+    artifacts = {
+        **evidence.cpu_report["release_artifacts"],
+        "qualification_profiles": [
+            dict(profile) for profile in header["qualification_profiles"] if profile["profile_id"] in CPU_PROFILE_ORDER
+        ],
+        "capture_manifest_digest": header["capture_manifest_digest"],
+        "capture_manifests": dict(header["capture_manifests"]),
+        "primary_capture_identity": dict(header["primary_capture_identity"]),
+        "rollback_report_digest": header["rollback_report_digest"],
+    }
+    artifacts["artifacts_digest"] = sha256_json({key: value for key, value in artifacts.items() if key != "artifacts_digest"})
+    evidence.cpu_report["release_artifacts"] = artifacts
+    evidence.cpu_report["report_digest"] = sha256_json({
+        key: value for key, value in evidence.cpu_report.items() if key != "report_digest"
+    })
+    path.write_bytes(_seal(header))
+    return path, header
 
 
 @dataclass(frozen=True)
@@ -232,6 +258,81 @@ def test_same_source_calls_raw_cpu_reader_and_frozen_docs_still_cannot_seal(evid
     assert result["budget"]["unknown_attempt_count"] == 1
     assert result["budget"]["remaining_ns"] is None
     assert "gpu_budget_unreconciled" in result["blockers"]
+    assert "release_manifest" not in result
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_builder_binds_manifest_cpu_rollback_and_ledger_references(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage, release_manifest: tuple[Path, dict[str, Any]],
+    capsys: pytest.CaptureFixture[str], expanded: bool,
+) -> None:
+    path, header = release_manifest
+    inputs = cpu_stage.inputs if expanded else evidence.inputs
+    assert _builder().main(_admission_cli_args({**inputs, "release_manifest": path})) == 2
+    captured = capsys.readouterr()
+    assert not captured.err
+    report = json.loads(captured.out)
+    _assert_no_go(report)
+    assert report["release_manifest"] == {
+        "scope": "cpu-rollback-ledger-references-only", "status": "matched", "bundle_verified": False,
+        "manifest_digest": header["manifest_digest"], "manifest_sha256": sha256_bytes(path.read_bytes()),
+        "checked_fields": ["capture_manifest_digest", "capture_manifests", "occupancy_ledger_sha256",
+                           "primary_capture_identity", "qualification_profiles", "rollback_report_digest"],
+        "checked_profile_ids": sorted(CPU_PROFILE_ORDER),
+    }
+    assert len(cpu_stage.calls) == int(expanded) and len(evidence.cpu_calls) == int(not expanded)
+
+
+@pytest.mark.parametrize(("keys", "message"), [
+    (("qualification_profiles", 0, "environment_manifest_digest"), "CPU qualification profiles"),
+    (("qualification_profiles", 1, "evidence_digest"), "CPU qualification profiles"),
+    (("capture_manifest_digest",), "capture_manifest_digest"),
+    (("capture_manifests", "no-kv"), "capture_manifests"),
+    (("primary_capture_identity", "event_stream_sha256"), "primary_capture_identity"),
+    (("rollback_report_digest",), "rollback_report_digest"),
+    (("occupancy_ledger_sha256",), "occupancy_ledger_sha256"),
+])
+def test_admission_rejects_resealed_manifest_references_that_differ_from_verified_bytes(
+    evidence: _AdmissionFixture, release_manifest: tuple[Path, dict[str, Any]], keys: tuple[str | int, ...], message: str,
+) -> None:
+    path, header = release_manifest
+    target: Any = header
+    for key in keys[:-1]:
+        target = target[key]
+    target[keys[-1]] = "f" * 64
+    path.write_bytes(_seal(header))
+    with pytest.raises(ValueError, match=message):
+        admission.evaluate_policy_release_admission(**evidence.inputs, release_manifest=path)
+    assert len(evidence.cpu_calls) == 1
+
+
+def test_manifest_reference_checks_skip_stale_cpu_evidence(
+    evidence: _AdmissionFixture, release_manifest: tuple[Path, dict[str, Any]],
+) -> None:
+    path, header = release_manifest
+    cpu_header_path = evidence.inputs["linux_profile"] / "profile-result.json"
+    raw = json.loads(cpu_header_path.read_bytes())
+    raw["source_identity"]["project_root_digest"] = "f" * 64
+    _write_json(cpu_header_path, raw)
+    report = admission.evaluate_policy_release_admission(**evidence.inputs, release_manifest=path)
+    _assert_no_go(report)
+    assert report["release_manifest"] == {
+        "scope": "cpu-rollback-ledger-references-only", "status": "not_checked", "bundle_verified": False,
+        "manifest_digest": header["manifest_digest"], "manifest_sha256": sha256_bytes(path.read_bytes()),
+        "checked_fields": [], "reason": "cpu_prerequisite_source_mismatch",
+    }
+    assert not evidence.cpu_calls
+
+
+def test_manifest_source_pin_rejects_wrong_source_before_cpu_readback(
+    evidence: _AdmissionFixture, release_manifest: tuple[Path, dict[str, Any]],
+) -> None:
+    path, header = release_manifest
+    header["source_identity"]["project_root_digest"] = "f" * 64
+    path.write_bytes(_seal(header))
+    with pytest.raises(IllmError, match="manifest belongs to a different source"):
+        admission.evaluate_policy_release_admission(**evidence.inputs, release_manifest=path)
+    assert not evidence.cpu_calls
 
 
 @pytest.mark.parametrize("evidence", ["dev"], indirect=True)

@@ -6,6 +6,7 @@ on:
 
 jobs:
   legacy-format-contract:
+    name: legacy-format-contract (${{ matrix.os }})
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -30,6 +31,7 @@ jobs:
           path: out/legacy
           if-no-files-found: error
   reference:
+    name: reference (${{ matrix.profile }})
     timeout-minutes: 30
     env:
       OMP_NUM_THREADS: "1"
@@ -69,11 +71,30 @@ jobs:
         if: ${{ hashFiles('release/v0.1.0/manifest.json') != '' }}
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python -m illm release verify release/v0.1.0/manifest.json
       - name: Verify V0.2 bundle and bind final V0.2 to the event commit
+        id: v02_release_snapshot
         shell: pwsh
+        env:
+          ILLM_CI_PROFILE: ${{ matrix.profile }}
         run: |
           $snapshot = python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python scripts/check_v02_release_snapshot.py --manifest release/v0.2.0/manifest.json --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $snapshot | Tee-Object -FilePath out/v0.1/v02-release-snapshot.json
+          $report = $snapshot | ConvertFrom-Json -AsHashtable
+          if ($report.status -eq 'pass' -and $report.source_binding -eq 'current') {
+            $runId = [long]$env:GITHUB_RUN_ID
+            $runAttempt = [long]$env:GITHUB_RUN_ATTEMPT
+            if ($runId -le 0 -or $runAttempt -le 0) { throw 'Invalid GitHub Actions run identity' }
+            $envelope = [ordered]@{
+              schema_version = 1
+              repository = $env:GITHUB_REPOSITORY
+              run_id = $runId
+              run_attempt = $runAttempt
+              profile = $env:ILLM_CI_PROFILE
+              snapshot = $report
+            }
+            $envelope | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath out/v0.1/v02-release-ci.json -Encoding utf8NoBOM
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'release_snapshot=true' -Encoding utf8NoBOM
+          }
       - name: Toy capture
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python -m illm demo toy-scheduler --seed 7 --steps 20 --capture out/v0.0
       - name: R0 playback
@@ -102,6 +123,13 @@ jobs:
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python scripts/render_streaming_learning.py out/v0.2/exercise/captures/cancel-after-launch --output out/v0.2/learning
       - name: Independently regenerate V0.2 learning views
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python scripts/render_streaming_learning.py out/v0.2/exercise/captures/cancel-after-launch --output out/v0.2/learning --verify-existing
+      - name: Upload V0.2 release snapshot
+        if: ${{ steps.v02_release_snapshot.outputs.release_snapshot == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: v02-release-snapshot-${{ matrix.profile }}-attempt-${{ github.run_attempt }}
+          path: out/v0.1/v02-release-ci.json
+          if-no-files-found: error
       - name: Upload development check artifacts (not a release qualification)
         if: always()
         uses: actions/upload-artifact@v4

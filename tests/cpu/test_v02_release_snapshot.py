@@ -277,3 +277,17 @@ def test_ci_keeps_old_bundles_historical_and_checks_v02_released_source_mode() -
     assert all(not line.strip().startswith("if:") for line in lines[step:index])
     old = [line for line in workflow.splitlines() if "illm release verify release/v0." in line]
     assert old and all("--require-current-source" not in line for line in old)
+
+
+def test_ci_uploads_dedicated_attempt_bound_snapshot() -> None:
+    workflow = (ROOT / ".github/workflows/cpu.yml").read_text(encoding="utf-8")
+    assert "name: legacy-format-contract (${{ matrix.os }})" in workflow
+    assert "name: reference (${{ matrix.profile }})" in workflow
+    assert "id: v02_release_snapshot" in workflow
+    upload = workflow.split("- name: Upload V0.2 release snapshot\n", 1)[1].split("\n      - ", 1)[0]
+    assert "if: ${{ steps.v02_release_snapshot.outputs.release_snapshot == 'true' }}" in upload
+    assert "uses: actions/upload-artifact@v4" in upload
+    assert "name: v02-release-snapshot-${{ matrix.profile }}-attempt-${{ github.run_attempt }}" in upload
+    assert "path: out/v0.1/v02-release-ci.json" in upload
+    assert "if-no-files-found: error" in upload
+    assert "name: v0.1-${{ matrix.profile }}-checks" in workflow

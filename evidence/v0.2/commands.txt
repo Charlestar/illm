@@ -73,11 +73,21 @@ as a release profile. The published v0.1.0 tag and bundle remain immutable.
    lock or auto-clear a stale lock without auditing the interrupted transaction.
 
 9. Commit/push the generated bundle without changing qualified source bytes.
-   Wait for all CI jobs on that exact commit; an old green run is not sufficient.
-   Record the workflow run ID and attempt. In both reference matrix artifacts,
-   find v02-release-snapshot.json (generated under out/v0.1). Require status=pass,
-   source_binding=current, and released_metadata=true. Compare verified_commit and manifest_digest with
-   the publication commit and the independently verified release manifest.
+   Wait for all four jobs of reference-cpu-clean-room to pass on the exact
+   publication commit. If re-running, use one attempt containing all four jobs.
+   Save the GitHub API responses for that attempt and its jobs under ignored
+   out/release-ci/. Use the Actions REST endpoints below in the release repository.
+   GET actions/runs/RUN_ID/attempts/ATTEMPT
+   GET actions/runs/RUN_ID/attempts/ATTEMPT/jobs
+   GET actions/artifacts/ARTIFACT_ID
+   GET actions/artifacts/ARTIFACT_ID/zip
+   For each of v02-release-snapshot-v01-ci-windows-attempt-ATTEMPT and
+   v02-release-snapshot-v01-ci-linux-attempt-ATTEMPT, keep the artifact metadata
+   and the original downloaded ZIP. Verify the exports against the clean
+   publication checkout with:
+   python scripts/check_v02_release_ci.py --repository Charlestar/illm --commit EXACT_CI_GREEN_COMMIT --run-id RUN_ID --run-attempt ATTEMPT --manifest release/v0.2.0/manifest.json --run-metadata out/release-ci/run.json --jobs-metadata out/release-ci/jobs.json --windows-artifact out/release-ci/windows.json out/release-ci/windows.zip --linux-artifact out/release-ci/linux.json out/release-ci/linux.zip
+   The checker independently reads the local bundle and matches both uploaded
+   snapshots against it. Retrieve the exports from GitHub using a trusted account.
    CI checks released metadata and current source on final package0.2.0 and on
    refs/tags/v0.2.0. Later-version main checks this old bundle historically, so a
    future V0.3 change does not pretend to be the V0.2 qualified source.
