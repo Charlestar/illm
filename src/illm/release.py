@@ -336,15 +336,14 @@ def verify_release_bundle(
 
     if path.is_symlink() or path.parent.is_symlink():
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "release root cannot be a symlink")
-    header, raw = _release_manifest_header(path)
+    header, _ = _release_manifest_header(path)
     if type(header.get("schema_version")) is int and header["schema_version"] == 3:
-        from illm.stateful_policy_release_manifest import parse_policy_release_manifest_bytes
+        from illm.stateful_policy_release_core import verify_policy_release_core
 
-        manifest = parse_policy_release_manifest_bytes(raw, expected_source_identity=expected_source_identity)
-        if path.name != "manifest.json":
-            raise IllmError(ErrorCode.INVALID_ARGUMENT, "policy release requires manifest.json")
+        core = verify_policy_release_core(path, expected_source_identity=expected_source_identity)
         raise IllmError(ErrorCode.CAPTURE_INCOMPLETE, "schema3 bundle verification requires the policy GPU profile reader",
-                        {"manifest_digest": manifest["manifest_digest"], "bundle_verified": False})
+                        {"manifest_digest": core["manifest_digest"], "bundle_verified": False,
+                         "core_verification_digest": core["verification_digest"]})
     if type(header.get("schema_version")) is int and header["schema_version"] == 2:
         from illm.stateful_release import verify_stateful_release_bundle
 

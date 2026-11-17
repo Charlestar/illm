@@ -8,8 +8,11 @@ from typing import Any, cast
 
 from illm.canonical import sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
-from illm.policy_cpu_numerical_contract import TINY_ORACLE_MANIFEST_DIGEST, TINY_SPEC_ID, TINY_WEIGHTS_DIGEST, strict_json
+from illm.policy_cpu_numerical_contract import (
+    NumericalEvidenceError, TINY_ORACLE_MANIFEST_DIGEST, TINY_SPEC_ID, TINY_WEIGHTS_DIGEST, strict_json,
+)
 from illm.reference_qualification import SOURCE_FIELDS, _digest
+from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER
 from illm.stateful_policy_gate_contract import (
     APPROVAL_SHA256, CAPTURE_CAPABILITIES, CAPTURE_EVENT_CATALOG, CAPTURE_EVENT_ENVELOPE_VERSION,
     INPUT_MANIFEST_DIGEST, METRIC_REGISTRY_DIGEST, POLICY_PROFILE_RUNTIME_IDS, PROTOCOL_SHA256,
@@ -140,3 +143,19 @@ def inspect_policy_release_manifest(
     }
     result["inspection_digest"] = sha256_json(result)
     return result
+
+
+def _verify_policy_manifest_references(
+    manifest: Mapping[str, Any], artifacts: Mapping[str, Any], ledger_sha256: str,
+) -> list[str]:
+    """Match manifest declarations to verified CPU, rollback and ledger facts."""
+    profiles = [profile for profile in manifest["qualification_profiles"] if profile["profile_id"] in CPU_PROFILE_ORDER]
+    if profiles != artifacts["qualification_profiles"]:
+        raise NumericalEvidenceError("release manifest CPU qualification profiles differ from verified evidence")
+    fields = ("capture_manifest_digest", "capture_manifests", "primary_capture_identity", "rollback_report_digest")
+    for field in fields:
+        if manifest[field] != artifacts[field]:
+            raise NumericalEvidenceError(f"release manifest {field} differs from verified evidence")
+    if manifest["occupancy_ledger_sha256"] != ledger_sha256:
+        raise NumericalEvidenceError("release manifest occupancy_ledger_sha256 differs from verified history")
+    return sorted((*fields, "occupancy_ledger_sha256", "qualification_profiles"))

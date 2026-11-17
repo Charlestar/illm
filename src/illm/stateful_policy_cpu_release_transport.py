@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
@@ -128,22 +129,20 @@ def _cpu_release_component_roots(root: Path) -> tuple[Path, Path, Path]:
     return _expanded_profile_root(profiles, windows_id), _expanded_profile_root(profiles, linux_id), rollback
 
 
-def verify_policy_cpu_release_components(
-    root: Path, *, expected_source_identity: Mapping[str, str],
-) -> dict[str, Any]:
-    """Re-derive CPU facts and verify all staged copies against their source bytes."""
-    root = _plain(root)
-    windows_profile, linux_profile, rollback = _cpu_release_component_roots(root)
-    # The caller's restore controls expanded bytes. This on-disk census
-    # enforces portable names and inventory limits without rehashing raw tensors.
-    before = _snapshot(root, sys.maxsize)
+def _verify_cpu_tree_members(
+    root: Path, roots: tuple[Path, Path, Path], before: Mapping[str, os.stat_result],
+    *, expected_source_identity: Mapping[str, str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Derive the CPU member pins and verify their release-facing copies."""
+    windows_profile, linux_profile, rollback = roots
     prerequisites, profiles, (rollback_root, rollback_report) = _verify_policy_cpu_prerequisites(
         windows_profile=windows_profile, linux_profile=linux_profile, rollback=rollback,
         expected_source_identity=expected_source_identity, include_release_artifacts=True,
     )
     layout, trees = _release_layout(profiles, rollback_root, rollback_report)
-    names = {f"{tree.prefix}/{name}" for tree in trees for name in tree.files}
-    _require(before.keys() == names, "expanded CPU member inventory differs")
+    pins = {f"{tree.prefix}/{name}": pin for tree in trees for name, pin in tree.files.items()}
+    prefixes = ("capture/", "screenshots/", "rollback/", *(f"qualification/profiles/{role}/" for role in CPU_PROFILE_ORDER))
+    _require(pins.keys() == {name for name in before if name.startswith(prefixes)}, "expanded CPU member inventory differs")
     for tree in trees:
         if tree.prefix.startswith("capture/") or tree.prefix == "screenshots":
             for name, pin in tree.files.items():
@@ -154,17 +153,29 @@ def verify_policy_cpu_release_components(
                         digest.update(block)
                 _require(digest.hexdigest() == pin, f"expanded CPU alias bytes differ: {path}")
 
-    after = _snapshot(root, sys.maxsize)
-    _require(before.keys() == after.keys() and all(
-        _stat_identity(info) == _stat_identity(after[name]) for name, info in before.items()
-    ), "expanded CPU members changed during verification")
     result = {
         "schema_version": 1, "report_kind": _VERIFY_KIND, "scope": "cpu-release-components-only", "status": "pass",
         "source_identity": prerequisites["source_identity"], **layout,
         "cpu_prerequisites": prerequisites,
         "release_candidate_created": False, "gpu_qualification_granted": False, "global_qualification_granted": False,
     }
-    return {**result, "verification_digest": sha256_json(result)}
+    return {**result, "verification_digest": sha256_json(result)}, pins
+
+
+def verify_policy_cpu_release_components(
+    root: Path, *, expected_source_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Re-derive CPU facts and verify all staged copies against their source bytes."""
+    root = _plain(root)
+    roots = _cpu_release_component_roots(root)
+    before = _snapshot(root, sys.maxsize)
+    result, pins = _verify_cpu_tree_members(root, roots, before, expected_source_identity=expected_source_identity)
+    _require(before.keys() == pins.keys(), "expanded CPU member inventory differs")
+    after = _snapshot(root, sys.maxsize)
+    _require(before.keys() == after.keys() and all(
+        _stat_identity(info) == _stat_identity(after[name]) for name, info in before.items()
+    ), "expanded CPU members changed during verification")
+    return result
 
 
 def pack_policy_cpu_release_components(

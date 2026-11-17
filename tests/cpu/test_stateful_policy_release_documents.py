@@ -18,7 +18,10 @@ from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError
 from illm.reference_qualification import BASE_LOCKS, BOOTSTRAP_FILES, PROJECT_FILES
-from illm.stateful_policy_release_documents import verify_policy_release_documents
+from illm.stateful_policy_release_documents import (
+    _verify_policy_release_document_members,
+    verify_policy_release_documents,
+)
 from illm.stateful_release import DOCUMENT_SOURCES
 
 
@@ -110,6 +113,27 @@ def test_binds_closed_roles_and_deterministic_report(documents: _DocumentsFixtur
         key: value for key, value in report.items() if key != "documentation_digest"
     })
     assert _verify(documents) == report
+
+
+def test_release_root_document_members_have_the_same_report(documents: _DocumentsFixture) -> None:
+    report = _verify(documents)
+    _write_json(documents.root / "manifest.json", {"schema_version": 3})
+    assert _verify_policy_release_document_members(
+        documents.root, documents.provenance, expected_source_identity=documents.expected,
+    ) == report
+    with pytest.raises(IllmError, match="unexpected role: manifest.json"):
+        _verify(documents)
+
+
+def test_release_root_rejects_modified_document_member(documents: _DocumentsFixture) -> None:
+    _write_json(documents.root / "manifest.json", {"schema_version": 3})
+    with (documents.root / "teach-back.md").open("ab") as stream:
+        stream.write(b"\nEdited teaching material.\n")
+    with pytest.raises(IllmError, match="differs from source provenance: teach-back.md") as caught:
+        _verify_policy_release_document_members(
+            documents.root, documents.provenance, expected_source_identity=documents.expected,
+        )
+    assert caught.value.code == ErrorCode.TOOLCHAIN_MISMATCH
 
 
 def test_rejects_copied_bytes_differing_from_provenance(documents: _DocumentsFixture) -> None:

@@ -79,6 +79,9 @@ def _parser() -> IllmArgumentParser:
     inspect_policy = release_subparsers.add_parser("inspect-policy", help="Inspect schema3 manifest references")
     inspect_policy.add_argument("manifest", type=Path)
     inspect_policy.add_argument("--require-current-source", action="store_true")
+    verify_policy_core = release_subparsers.add_parser("verify-policy-core", help="Verify Schema 3 CPU, document and ledger members")
+    verify_policy_core.add_argument("manifest", type=Path)
+    verify_policy_core.add_argument("--require-current-source", action="store_true")
     verify_transport = release_subparsers.add_parser("verify-transport")
     verify_transport.add_argument("transport", type=Path)
     verify_transport.add_argument("--manifest-sha256", required=True)
@@ -289,6 +292,15 @@ def _release_inspect_policy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _release_verify_policy_core(args: argparse.Namespace) -> int:
+    from illm.stateful_policy_release_core import verify_policy_release_core
+
+    expected = reference_source_identity(Path.cwd()) if args.require_current_source else None
+    result = verify_policy_release_core(args.manifest, expected_source_identity=expected)
+    print(canonical_json_text(result))
+    return 0
+
+
 def _release_verify_transport(args: argparse.Namespace) -> int:
     from illm.release_transport import TransportLimits, materialized_transport
 
@@ -325,6 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _release_verify(args)
         if args.command == "release" and args.release_command == "inspect-policy":
             return _release_inspect_policy(args)
+        if args.command == "release" and args.release_command == "verify-policy-core":
+            return _release_verify_policy_core(args)
         if args.command == "release" and args.release_command == "verify-transport":
             return _release_verify_transport(args)
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "unsupported command")

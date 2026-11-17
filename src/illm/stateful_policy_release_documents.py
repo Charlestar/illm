@@ -104,15 +104,16 @@ def _verify_provenance(path: Path, expected: Mapping[str, str]) -> dict[str, str
 
 
 def _bound_document_snapshot(
-    documentation_root: Path, files: Mapping[str, str],
+    documentation_root: Path, files: Mapping[str, str], *, exact_inventory: bool = True,
 ) -> tuple[dict[str, dict[str, str]], bytes]:
     root = plain_path(_fs(Path(os.path.abspath(documentation_root))))
     remaining = set(_DOCUMENT_SOURCES)
     with os.scandir(root) as entries:
         for entry in entries:
-            if entry.name not in remaining:
+            if entry.name in remaining:
+                remaining.remove(entry.name)
+            elif exact_inventory:
                 _fail(f"V0.2 documentation has an unexpected role: {entry.name}")
-            remaining.remove(entry.name)
     if remaining:
         _fail("V0.2 documentation is missing roles: " + ", ".join(sorted(remaining)))
 
@@ -138,12 +139,11 @@ def _bound_document_snapshot(
     return documents, spec
 
 
-def verify_policy_release_documents(
-    documentation_root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str],
+def _verify_policy_documents(
+    root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str], exact_inventory: bool,
 ) -> dict[str, Any]:
-    """Check the exact flat document set and return a deterministic docs-only report."""
     files = _verify_provenance(source_provenance, expected_source_identity)
-    documents, spec = _bound_document_snapshot(documentation_root, files)
+    documents, spec = _bound_document_snapshot(root, files, exact_inventory=exact_inventory)
     verify_frozen_v02_policy_spec_bytes(spec)
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -155,6 +155,22 @@ def verify_policy_release_documents(
     }
     report["documentation_digest"] = sha256_json(report)
     return report
+
+
+def verify_policy_release_documents(
+    documentation_root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Check the exact flat document set and return a deterministic docs-only report."""
+    return _verify_policy_documents(documentation_root, source_provenance,
+                                    expected_source_identity=expected_source_identity, exact_inventory=True)
+
+
+def _verify_policy_release_document_members(
+    root: Path, source_provenance: Path, *, expected_source_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Check document roles in a release root whose full inventory the caller validates."""
+    return _verify_policy_documents(root, source_provenance,
+                                    expected_source_identity=expected_source_identity, exact_inventory=False)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

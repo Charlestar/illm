@@ -29,7 +29,7 @@ from illm.stateful_policy_gpu_components import _GIT_COMMIT, verify_policy_gpu_c
 from illm.stateful_policy_gpu_process_archive import WORKER_SOURCE_PATH, PolicyGpuProcessEvidence
 from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, SCHEMA_VERSION
 from illm.stateful_policy_release_documents import _FROZEN_DIGESTS, _bound_document_snapshot, _json_object, _read_bounded
-from illm.stateful_policy_release_manifest import inspect_policy_release_manifest
+from illm.stateful_policy_release_manifest import _verify_policy_manifest_references, inspect_policy_release_manifest
 from illm.stateful_policy_release_spec import verify_frozen_v02_policy_spec_bytes
 from illm.stateful_policy_rollback import REPORT_KIND as ROLLBACK_KIND, REPORT_SCHEMA_VERSION as ROLLBACK_SCHEMA_VERSION
 from illm.stateful_qualification import _V02_VERSION
@@ -92,16 +92,8 @@ def _bind_manifest_references(
     if cpu["status"] != "verified":
         return {**receipt, "status": "not_checked", "reason": "cpu_prerequisite_source_mismatch", "checked_fields": []}
 
-    artifacts = cpu["facts"]["release_artifacts"]
-    profiles = [profile for profile in manifest["qualification_profiles"] if profile["profile_id"] in CPU_PROFILE_ORDER]
-    _require(profiles == artifacts["qualification_profiles"],
-             "release manifest CPU qualification profiles differ from verified evidence")
-    fields = ("capture_manifest_digest", "capture_manifests", "primary_capture_identity", "rollback_report_digest")
-    for field in fields:
-        _require(manifest[field] == artifacts[field], f"release manifest {field} differs from verified evidence")
-    _require(manifest["occupancy_ledger_sha256"] == ledger_sha256,
-             "release manifest occupancy_ledger_sha256 differs from verified history")
-    return {**receipt, "status": "matched", "checked_fields": sorted((*fields, "occupancy_ledger_sha256", "qualification_profiles")),
+    fields = _verify_policy_manifest_references(manifest, cpu["facts"]["release_artifacts"], ledger_sha256)
+    return {**receipt, "status": "matched", "checked_fields": fields,
             "checked_profile_ids": sorted(CPU_PROFILE_ORDER)}
 
 
