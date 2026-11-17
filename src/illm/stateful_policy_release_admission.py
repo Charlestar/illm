@@ -10,6 +10,7 @@ import argparse
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +18,7 @@ from illm.canonical import canonical_json_text, sha256_bytes, sha256_json
 from illm.domain.errors import IllmError
 from illm.policy_cpu_numerical_contract import NumericalEvidenceError, plain_path
 from illm.reference_qualification import SOURCE_FIELDS, _digest, _fs, _source_provenance
+from illm.release_transport import TransportLimits, materialized_transport
 from illm.stateful_policy_budget_preflight import evaluate_policy_budget_preflight
 from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER, verify_policy_cpu_prerequisites
 from illm.stateful_policy_cpu_release_transport import _cpu_release_component_roots, verify_policy_cpu_release_components
@@ -223,6 +225,11 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
     for name in ("windows-profile", "linux-profile", "rollback"):
         parser.add_argument(f"--{name}", type=Path, help="Individual evidence path, used with the other two individual paths")
     parser.add_argument("--cpu-components-root", type=Path, help="Expanded policy-pack-cpu directory")
+    parser.add_argument("--cpu-transport", type=Path, help="Compressed policy-pack-cpu archive")
+    parser.add_argument("--cpu-transport-manifest-sha256", help="Independent SHA-256 of the CPU transport manifest")
+    parser.add_argument("--max-expanded-bytes", type=int, help="Maximum expanded bytes for the CPU transport")
+    parser.add_argument("--max-packed-bytes", type=int, help="Maximum compressed part bytes for the CPU transport")
+    parser.add_argument("--scratch-parent", type=Path, help="Existing parent for the temporary CPU transport restoration")
     for name in ("occupancy-ledger", "occupancy-receipts"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--ledger-sha256", required=True)
@@ -235,15 +242,30 @@ def main(argv: Sequence[str] | None = None, *, default_source_root: Path | None 
     parser.add_argument("--gpu-process-manifest-sha256", help="External pin for the GPU process manifest bytes")
     args = parser.parse_args(argv)
     try:
-        result = evaluate_policy_release_admission(
-            source_root=args.source_root, windows_profile=args.windows_profile, linux_profile=args.linux_profile,
-            rollback=args.rollback, occupancy_ledger=args.occupancy_ledger, occupancy_receipts=args.occupancy_receipts,
-            cpu_components_root=args.cpu_components_root,
-            expected_ledger_sha256=args.ledger_sha256, documentation_root=args.documentation_root, gpu_profile=args.gpu_profile,
-            gpu_components_root=args.gpu_components, gpu_components_manifest_sha256=args.gpu_components_manifest_sha256,
-            gpu_qualification_commit=args.gpu_qualification_commit,
-            gpu_process_root=args.gpu_process, gpu_process_manifest_sha256=args.gpu_process_manifest_sha256,
-        )
+        transport_options = (args.cpu_transport_manifest_sha256, args.max_expanded_bytes, args.max_packed_bytes, args.scratch_parent)
+        with ExitStack() as scratch:
+            cpu_root = args.cpu_components_root
+            if args.cpu_transport is not None:
+                _require(all(option is not None for option in transport_options),
+                         "CPU transport requires its manifest byte pin, both byte limits and a scratch parent")
+                _require(all(path is None for path in (cpu_root, args.windows_profile, args.linux_profile, args.rollback)),
+                         "CPU transport cannot be combined with expanded or individual CPU roots")
+                cpu_root = scratch.enter_context(materialized_transport(
+                    args.cpu_transport, manifest_sha256=args.cpu_transport_manifest_sha256,
+                    limits=TransportLimits(args.max_expanded_bytes, args.max_packed_bytes),
+                    scratch_parent=args.scratch_parent,
+                ))
+            else:
+                _require(all(option is None for option in transport_options), "CPU transport options require --cpu-transport")
+            result = evaluate_policy_release_admission(
+                source_root=args.source_root, windows_profile=args.windows_profile, linux_profile=args.linux_profile,
+                rollback=args.rollback, occupancy_ledger=args.occupancy_ledger, occupancy_receipts=args.occupancy_receipts,
+                cpu_components_root=cpu_root,
+                expected_ledger_sha256=args.ledger_sha256, documentation_root=args.documentation_root, gpu_profile=args.gpu_profile,
+                gpu_components_root=args.gpu_components, gpu_components_manifest_sha256=args.gpu_components_manifest_sha256,
+                gpu_qualification_commit=args.gpu_qualification_commit,
+                gpu_process_root=args.gpu_process, gpu_process_manifest_sha256=args.gpu_process_manifest_sha256,
+            )
     except (OSError, ValueError, TypeError, KeyError, IllmError) as exc:
         print(canonical_json_text({"status": "invalid_input", "error": str(exc), "candidate_sealable": False}), file=sys.stderr)
         return 1

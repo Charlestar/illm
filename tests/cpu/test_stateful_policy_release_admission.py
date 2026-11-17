@@ -14,6 +14,7 @@ import pytest
 from illm import stateful_policy_release_admission as admission
 from illm.canonical import sha256_bytes, sha256_json
 from illm.domain.errors import IllmError
+from illm.release_transport import TransportLimits, pack_transport
 from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER
 from illm.stateful_policy_gpu_process_archive import WORKER_SOURCE_PATH, PolicyGpuProcessEvidence
 from illm.stateful_policy_qualification import CONTRACT_REVISION, PROFILE_KIND, SCHEMA_VERSION
@@ -475,3 +476,99 @@ def test_builder_dispatches_expanded_cpu_components_and_refuses_mixed_flags(
     captured = capsys.readouterr()
     assert not captured.out
     assert "one expanded CPU components root or all three individual" in json.loads(captured.err)["error"]
+
+
+@dataclass(frozen=True)
+class _CpuTransport:
+    inputs: dict[str, Any]
+    archive: Path
+    scratch: Path
+
+
+@pytest.fixture
+def cpu_transport(cpu_stage: _CpuStage, tmp_path: Path) -> _CpuTransport:
+    archive, scratch = tmp_path / "packed", tmp_path / "scratch"
+    scratch.mkdir()
+    limits = TransportLimits(65536, 65536)
+    manifest_pin = pack_transport(cpu_stage.root, archive, limits=limits)
+    inputs = {key: value for key, value in cpu_stage.inputs.items() if key != "cpu_components_root"}
+    inputs.update(cpu_transport=archive, cpu_transport_manifest_sha256=manifest_pin,
+                  max_expanded_bytes=limits.max_expanded_bytes, max_packed_bytes=limits.max_packed_bytes,
+                  scratch_parent=scratch)
+    return _CpuTransport(inputs, archive, scratch)
+
+
+@pytest.mark.parametrize("reader_error", [False, True])
+def test_builder_reads_pinned_cpu_transport_and_reclaims_scratch(
+    evidence: _AdmissionFixture, cpu_stage: _CpuStage, cpu_transport: _CpuTransport, reader_error: bool,
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builder = _builder()
+    assert builder.main(_admission_cli_args(cpu_stage.inputs)) == 2
+    expanded = capsys.readouterr()
+    assert not expanded.err
+    _assert_no_go(json.loads(expanded.out))
+    seen: list[Path] = []
+
+    def resolve(root: Path) -> tuple[Path, Path, Path]:
+        assert root.parent.parent.samefile(cpu_transport.scratch)
+        roots = (root / "windows", root / "linux", root / "rollback")
+        for original, restored, header in zip(
+            cpu_stage.roots, roots, ("profile-result.json", "profile-result.json", "rollback-report.json"), strict=True,
+        ):
+            assert (restored / header).read_bytes() == (original / header).read_bytes()
+        return roots
+
+    def verify(root: Path, *, expected_source_identity: dict[str, str]) -> dict[str, Any]:
+        assert root.is_dir()
+        assert expected_source_identity == evidence.metadata["source_identity"]
+        seen.append(root)
+        if reader_error:
+            raise ValueError("reader rejected restored CPU evidence")
+        return cpu_stage.report
+
+    monkeypatch.setattr(admission, "_cpu_release_component_roots", resolve)
+    monkeypatch.setattr(admission, "verify_policy_cpu_release_components", verify)
+    assert builder.main(_admission_cli_args(cpu_transport.inputs)) == (1 if reader_error else 2)
+    packed = capsys.readouterr()
+    if reader_error:
+        assert not packed.out
+        error = json.loads(packed.err)
+        assert error["status"] == "invalid_input"
+        assert "reader rejected restored CPU evidence" in error["error"]
+    else:
+        assert packed == expanded
+    assert len(seen) == 1 and not seen[0].exists()
+    assert not list(cpu_transport.scratch.iterdir())
+    assert cpu_transport.archive.is_dir()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("cpu_transport", None),
+    ("cpu_transport_manifest_sha256", None),
+    ("max_expanded_bytes", None),
+    ("max_packed_bytes", None),
+    ("scratch_parent", None),
+    ("cpu_transport_manifest_sha256", "0" * 64),
+    ("max_expanded_bytes", 1),
+    ("max_packed_bytes", 1),
+    ("cpu_components_root", "mixed"),
+    ("rollback", "mixed"),
+])
+def test_builder_rejects_invalid_cpu_transport_inputs_before_admission(
+    cpu_transport: _CpuTransport, key: str, value: object, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inputs = {**cpu_transport.inputs, key: value}
+    if value is None:
+        del inputs[key]
+
+    def unexpected(**kwargs: Any) -> dict[str, Any]:
+        pytest.fail(f"invalid transport reached admission: {kwargs}")
+
+    monkeypatch.setattr(admission, "evaluate_policy_release_admission", unexpected)
+    assert _builder().main(_admission_cli_args(inputs)) == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert json.loads(captured.err)["status"] == "invalid_input"
+    assert not list(cpu_transport.scratch.iterdir())

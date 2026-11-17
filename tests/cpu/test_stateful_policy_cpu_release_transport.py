@@ -175,7 +175,7 @@ def restored_components(
     archive, restored = components.root / "p", components.root / "o"
     packed = components.pack(archive)
     restore_transport(archive, restored, manifest_sha256=packed["transport_manifest_sha256"], limits=_LIMITS)
-    original_verify = transport._verify_policy_cpu_prerequisites
+    original_verify = getattr(transport, "_verify_policy_cpu_prerequisites")
 
     def verify_restored_prerequisites(
         *, windows_profile: Path, linux_profile: Path, rollback: Path,
@@ -185,7 +185,7 @@ def restored_components(
             windows_profile=components.windows, linux_profile=components.linux, rollback=components.rollback,
             expected_source_identity=expected_source_identity, include_release_artifacts=include_release_artifacts,
         )
-        profiles = {}
+        profiles: dict[str, _Profile] = {}
         for role, path in ((PRIMARY, windows_profile), (_CLEANROOM, linux_profile)):
             assert path.parent.samefile(_fs(restored / components.profile_roots[role]).parent)
             _, profile, index = original_profiles[role]

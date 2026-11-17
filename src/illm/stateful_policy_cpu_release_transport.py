@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Mapping, Sequence
-from hashlib import file_digest
+from hashlib import sha256
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -148,9 +148,11 @@ def verify_policy_cpu_release_components(
         if tree.prefix.startswith("capture/") or tree.prefix == "screenshots":
             for name, pin in tree.files.items():
                 path = f"{tree.prefix}/{name}"
+                digest = sha256()
                 with _read_file(root / path, before[path]) as stream:
-                    actual = file_digest(stream, "sha256").hexdigest()
-                _require(actual == pin, f"expanded CPU alias bytes differ: {path}")
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                _require(digest.hexdigest() == pin, f"expanded CPU alias bytes differ: {path}")
 
     after = _snapshot(root, sys.maxsize)
     _require(before.keys() == after.keys() and all(
