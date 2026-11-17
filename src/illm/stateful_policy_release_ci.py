@@ -8,7 +8,7 @@ import zipfile
 import zlib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
@@ -73,7 +73,7 @@ def _verify_run(run: Mapping[str, Any], *, repository: str, run_id: int, attempt
     _require(_positive_int(repo_id) and type(head_repo.get("id")) is int and head_repo["id"] == repo_id
              and repo.get("full_name") == head_repo.get("full_name") == repository,
              "run or head repository differs from the release repository")
-    return int(repo_id)
+    return cast(int, repo_id)
 
 
 def _verify_jobs(jobs: Mapping[str, Any], *, repository: str, run_id: int, attempt: int, commit: str) -> dict[str, int]:
@@ -82,7 +82,7 @@ def _verify_jobs(jobs: Mapping[str, Any], *, repository: str, run_id: int, attem
              and isinstance(records, list) and len(records) == len(_JOBS), "expected all four jobs from one attempt")
     run_url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
     matched: dict[str, int] = {}
-    for job in records:
+    for job in cast(list[object], records):
         if not isinstance(job, dict) or not isinstance(job.get("name"), str):
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "V0.2 release CI: malformed job record")
         name, job_id = job["name"], job.get("id")
@@ -99,10 +99,10 @@ def _verify_jobs(jobs: Mapping[str, Any], *, repository: str, run_id: int, attem
             steps = job.get("steps")
             _require(isinstance(steps, list) and all(isinstance(step, dict) for step in steps), f"{name} lacks step metadata")
             for required in (_SNAPSHOT_STEP, _UPLOAD_STEP):
-                matching = [step for step in steps if step.get("name") == required]
+                matching = [step for step in cast(list[dict[str, Any]], steps) if step.get("name") == required]
                 _require(len(matching) == 1 and matching[0].get("status") == "completed"
                          and matching[0].get("conclusion") == "success", f"{name} did not pass step {required}")
-        matched[name] = int(job_id)
+        matched[name] = cast(int, job_id)
     return matched
 
 
@@ -154,7 +154,7 @@ def verify_policy_release_ci(
                     "profile": profile, "snapshot": local_snapshot}
         _require(canonical_json_bytes(receipt) == canonical_json_bytes(expected),
                  f"{profile} receipt differs from the requested run, attempt, profile or local release snapshot")
-        artifact_ids.add(int(artifact_id))
+        artifact_ids.add(cast(int, artifact_id))
         receipts[profile] = {"artifact_id": artifact_id, "archive_sha256": pin, "receipt_digest": sha256_json(receipt)}
     result = {
         "schema_version": 1, "report_kind": "illm-v02-policy-release-ci-readback-v1", "status": "pass",
