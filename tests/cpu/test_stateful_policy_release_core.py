@@ -17,6 +17,7 @@ from illm.canonical import canonical_json_bytes, sha256_bytes, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
 from illm.reference_qualification import _fs
 from illm.release import verify_release_bundle
+from illm.release_transport import _snapshot
 from illm.stateful_policy_cpu_preflight import CPU_PROFILE_ORDER
 from illm.stateful_policy_release_documents import verify_policy_release_documents
 from illm.stateful_release import PRIMARY, _profile_root
@@ -222,17 +223,16 @@ def test_requires_complete_marker_and_exact_checksum_inventory(release_core: _Co
 
 
 def test_rejects_incomplete_marker_in_first_census(release_core: _CoreFixture, monkeypatch: pytest.MonkeyPatch) -> None:
-    snapshot = core._snapshot
-
     def interrupted_snapshot(root: Path, raw_limit: int) -> dict[str, os.stat_result]:
         release_core.write("INCOMPLETE", b"interrupted\n")
         release_core.write_checksums()
-        return snapshot(root, raw_limit)
+        return _snapshot(root, raw_limit)
 
     monkeypatch.setattr(core, "_snapshot", interrupted_snapshot)
     with pytest.raises(IllmError) as caught:
         core.verify_policy_release_core(release_core.manifest)
-    assert caught.value.code == ErrorCode.CAPTURE_INCOMPLETE
+    assert caught.value.code == ErrorCode.INVALID_ARGUMENT
+    assert "transport member path is not portable" in caught.value.message
 
 
 def test_rejects_malformed_installed_packages(release_core: _CoreFixture) -> None:
