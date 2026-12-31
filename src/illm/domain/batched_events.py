@@ -32,6 +32,8 @@ __all__ = [
     "BatchedEventKind",
     "EVENT_CATALOG_V03",
     "EVENT_ENVELOPE_VERSION_V03",
+    "REQUIRED_PAYLOAD_FIELDS_V03",
+    "validate_no_forbidden_v06_keys",
 ]
 
 
@@ -59,6 +61,12 @@ class BatchedEventKind(IntEnum):
     SCHEDULER_REQUEST_SELECTED = 3202
     SCHEDULER_REQUEST_DEFERRED = 3203
     SCHEDULER_PLAN_ROLLED_BACK = 3204
+    SCHEDULER_DECODE_BUDGET_RESERVED = 3205
+    SCHEDULER_PREFILL_CHUNK_PLANNED = 3206
+    SCHEDULER_CHUNK_DEFERRED = 3207
+    SCHEDULER_CHUNK_COMMITTED = 3208
+    SCHEDULER_CHUNK_ABORTED = 3209
+    ATTENTION_PLAN_V2_BUILT = 3210
 
     KV_SLOT_ACQUIRED = 3300
     KV_SLOT_RELEASED = 3301
@@ -94,6 +102,12 @@ _WIRE_NAMES: dict[BatchedEventKind, str] = {
     BatchedEventKind.SCHEDULER_REQUEST_SELECTED: "scheduler.request_selected",
     BatchedEventKind.SCHEDULER_REQUEST_DEFERRED: "scheduler.request_deferred",
     BatchedEventKind.SCHEDULER_PLAN_ROLLED_BACK: "scheduler.plan_rolled_back",
+    BatchedEventKind.SCHEDULER_DECODE_BUDGET_RESERVED: "scheduler.decode_budget_reserved",
+    BatchedEventKind.SCHEDULER_PREFILL_CHUNK_PLANNED: "scheduler.prefill_chunk_planned",
+    BatchedEventKind.SCHEDULER_CHUNK_DEFERRED: "scheduler.chunk_deferred",
+    BatchedEventKind.SCHEDULER_CHUNK_COMMITTED: "scheduler.chunk_committed",
+    BatchedEventKind.SCHEDULER_CHUNK_ABORTED: "scheduler.chunk_aborted",
+    BatchedEventKind.ATTENTION_PLAN_V2_BUILT: "attention.plan_v2_built",
     BatchedEventKind.KV_SLOT_ACQUIRED: "kv.slot_acquired",
     BatchedEventKind.KV_SLOT_RELEASED: "kv.slot_released",
     BatchedEventKind.QUEUE_COUNTER: "queue.counter",
@@ -113,6 +127,12 @@ _REPLAY_CRITICAL_KINDS = frozenset({
     BatchedEventKind.SCHEDULER_REQUEST_SELECTED,
     BatchedEventKind.SCHEDULER_REQUEST_DEFERRED,
     BatchedEventKind.SCHEDULER_PLAN_ROLLED_BACK,
+    BatchedEventKind.SCHEDULER_DECODE_BUDGET_RESERVED,
+    BatchedEventKind.SCHEDULER_PREFILL_CHUNK_PLANNED,
+    BatchedEventKind.SCHEDULER_CHUNK_DEFERRED,
+    BatchedEventKind.SCHEDULER_CHUNK_COMMITTED,
+    BatchedEventKind.SCHEDULER_CHUNK_ABORTED,
+    BatchedEventKind.ATTENTION_PLAN_V2_BUILT,
     BatchedEventKind.KV_SLOT_ACQUIRED,
     BatchedEventKind.KV_SLOT_RELEASED,
 })
@@ -147,10 +167,88 @@ REQUIRED_PAYLOAD_FIELDS_V03: dict[BatchedEventKind, frozenset[str]] = {
     BatchedEventKind.SCHEDULER_PLAN_ROLLED_BACK: frozenset({
         "step_id", "snapshot_version", "reason",
     }),
+    BatchedEventKind.SCHEDULER_DECODE_BUDGET_RESERVED: frozenset({
+        "step_id", "policy", "reserved_request_ids", "reserved_tokens",
+        "deferred_request_ids", "config_digest",
+    }),
+    BatchedEventKind.SCHEDULER_PREFILL_CHUNK_PLANNED: frozenset({
+        "step_id", "request_id", "row_type", "start_token", "end_token",
+        "cursor_before", "cursor_after", "planned_tokens", "is_final_chunk",
+        "reason", "config_digest", "plan_digest",
+    }),
+    BatchedEventKind.SCHEDULER_CHUNK_DEFERRED: frozenset({
+        "step_id", "request_id", "cursor_before", "cursor_after",
+        "reason", "config_digest",
+    }),
+    BatchedEventKind.SCHEDULER_CHUNK_COMMITTED: frozenset({
+        "step_id", "request_id", "row_type", "start_token", "end_token",
+        "cursor_before", "cursor_after", "committed_tokens", "is_final_chunk",
+        "reason", "config_digest", "plan_digest",
+    }),
+    BatchedEventKind.SCHEDULER_CHUNK_ABORTED: frozenset({
+        "step_id", "request_id", "row_type", "start_token", "end_token",
+        "cursor_before", "cursor_after", "aborted_tokens",
+        "reason", "config_digest", "plan_digest",
+    }),
+    BatchedEventKind.ATTENTION_PLAN_V2_BUILT: frozenset({
+        "step_id", "group_id", "backend", "num_rows", "row_types",
+        "query_lengths", "context_lengths", "sequence_lengths", "query_indptr",
+        "positions_digest", "block_tables_digest", "write_slots_digest",
+        "valid_mask_digest", "total_valid_query_tokens", "padded_query_tokens",
+        "plan_digest",
+    }),
     BatchedEventKind.KV_SLOT_ACQUIRED: frozenset({"request_id", "slot_id", "capacity_tokens", "allocated_bytes"}),
     BatchedEventKind.KV_SLOT_RELEASED: frozenset({"request_id", "slot_id", "released_bytes", "fence_completed"}),
     BatchedEventKind.QUEUE_COUNTER: frozenset({"queued_requests", "queued_tokens", "active_requests"}),
 }
+
+
+_FORBIDDEN_V06_KEYS = frozenset({
+    "prefix_key",
+    "prefix_keys",
+    "prefix_index",
+    "prefix_hit",
+    "prefix_hits",
+    "prefix_reuse",
+    "prefix_tokens",
+    "cached_prefix_tokens",
+    "shared_prefix_pages",
+    "cache_owner",
+    "cache_eviction",
+    "eviction",
+    "evicted",
+    "eviction_reason",
+    "radix_node",
+    "radix_tree",
+    "kv_tensors",
+    "k_tensor",
+    "v_tensor",
+    "key_tensor",
+    "value_tensor",
+    "key_cache",
+    "value_cache",
+    "k_cache",
+    "v_cache",
+    "kv_data",
+    "hidden_states",
+})
+
+
+def validate_no_forbidden_v06_keys(value: Any, *, path: str = "payload") -> None:
+    """Reject any K/V tensor or prefix/cache/eviction metadata in V0.6 (prefix_capability_absent)."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str.lower() in _FORBIDDEN_V06_KEYS:
+                raise IllmError(
+                    ErrorCode.CAPTURE_CORRUPT,
+                    "V0.6 metadata forbids K/V tensor and prefix/cache/eviction fields",
+                    {"field": f"{path}.{key_str}"},
+                )
+            validate_no_forbidden_v06_keys(item, path=f"{path}.{key_str}")
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            validate_no_forbidden_v06_keys(item, path=f"{path}[{index}]")
 
 
 def _freeze(value: Any) -> Any:
@@ -163,6 +261,7 @@ def _freeze(value: Any) -> Any:
 
 def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dict[str, Any]:
     result = validate_metadata(payload, name="payload")
+    validate_no_forbidden_v06_keys(result, path="payload")
     missing = REQUIRED_PAYLOAD_FIELDS_V03[kind] - set(result)
     if missing:
         raise IllmError(
@@ -174,6 +273,54 @@ def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dic
         raise IllmError(ErrorCode.CAPTURE_CORRUPT, "logical terminal outcome is unsupported")
     if kind is BatchedEventKind.KV_SLOT_RELEASED and result["fence_completed"] is not True:
         raise IllmError(ErrorCode.CAPTURE_CORRUPT, "KV slot release requires a completed fence")
+    if kind in {
+        BatchedEventKind.SCHEDULER_DECODE_BUDGET_RESERVED,
+        BatchedEventKind.SCHEDULER_PREFILL_CHUNK_PLANNED,
+        BatchedEventKind.SCHEDULER_CHUNK_DEFERRED,
+        BatchedEventKind.SCHEDULER_CHUNK_COMMITTED,
+        BatchedEventKind.SCHEDULER_CHUNK_ABORTED,
+        BatchedEventKind.ATTENTION_PLAN_V2_BUILT,
+    }:
+        if type(result["step_id"]) is not int or result["step_id"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "V0.6 event step_id must be a nonnegative integer")
+    if kind is BatchedEventKind.SCHEDULER_DECODE_BUDGET_RESERVED:
+        if type(result["reserved_tokens"]) is not int or result["reserved_tokens"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "reserved_tokens must be a nonnegative integer")
+        if (
+            not isinstance(result["reserved_request_ids"], list)
+            or not isinstance(result["deferred_request_ids"], list)
+            or len(result["reserved_request_ids"]) != result["reserved_tokens"]
+        ):
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "decode reservation request IDs disagree with reserved_tokens")
+    if kind in {
+        BatchedEventKind.SCHEDULER_PREFILL_CHUNK_PLANNED,
+        BatchedEventKind.SCHEDULER_CHUNK_COMMITTED,
+        BatchedEventKind.SCHEDULER_CHUNK_ABORTED,
+    }:
+        if result["row_type"] not in {"decode", "prefill", "recompute"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "chunk event row_type is invalid")
+        for int_key in ("start_token", "end_token", "cursor_before", "cursor_after"):
+            if type(result[int_key]) is not int or result[int_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"chunk event {int_key} must be nonnegative")
+        if result["end_token"] <= result["start_token"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "chunk event end_token must exceed start_token")
+        if result["cursor_after"] < result["cursor_before"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "chunk event cursor regressed")
+    if kind is BatchedEventKind.SCHEDULER_CHUNK_DEFERRED:
+        for int_key in ("cursor_before", "cursor_after"):
+            if type(result[int_key]) is not int or result[int_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"chunk deferred {int_key} must be nonnegative")
+    if kind is BatchedEventKind.ATTENTION_PLAN_V2_BUILT:
+        num_rows = result["num_rows"]
+        total_valid = result["total_valid_query_tokens"]
+        padded = result["padded_query_tokens"]
+        indptr = result["query_indptr"]
+        if type(num_rows) is not int or num_rows < 1:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "ATTENTION_PLAN_V2_BUILT num_rows must be positive")
+        if type(total_valid) is not int or total_valid < 1 or type(padded) is not int or padded < total_valid:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "ATTENTION_PLAN_V2_BUILT token counts are invalid")
+        if not isinstance(indptr, list) or len(indptr) != num_rows + 1 or indptr[-1] != total_valid:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "ATTENTION_PLAN_V2_BUILT query_indptr is invalid")
     return result
 
 

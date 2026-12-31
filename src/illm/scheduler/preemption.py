@@ -221,6 +221,7 @@ class PreemptionPolicy:
         max_preemptions_per_request: int = 2,
         min_residency_steps: int = 2,
         max_prefill_tokens_per_step: int,
+        allow_long_history_recompute: bool = False,
     ) -> None:
         if policy_version not in SUPPORTED_VICTIM_POLICIES:
             raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported victim_policy: {policy_version}")
@@ -230,10 +231,13 @@ class PreemptionPolicy:
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "min_residency_steps must be a nonnegative integer")
         if type(max_prefill_tokens_per_step) is not int or max_prefill_tokens_per_step < 1:
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "max_prefill_tokens_per_step must be a positive integer")
+        if type(allow_long_history_recompute) is not bool:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "allow_long_history_recompute must be bool")
         self.policy_version = policy_version
         self.max_preemptions_per_request = max_preemptions_per_request
         self.min_residency_steps = min_residency_steps
         self.max_prefill_tokens_per_step = max_prefill_tokens_per_step
+        self.allow_long_history_recompute = allow_long_history_recompute
 
     @staticmethod
     def victim_key(candidate: VictimCandidate) -> VictimKey:
@@ -253,7 +257,10 @@ class PreemptionPolicy:
             reason = INELIGIBLE_MAX_PREEMPTIONS
         elif candidate.steps_since_last_resume < self.min_residency_steps:
             reason = INELIGIBLE_MIN_RESIDENCY
-        elif candidate.committed_history_tokens > self.max_prefill_tokens_per_step:
+        elif (
+            not self.allow_long_history_recompute
+            and candidate.committed_history_tokens > self.max_prefill_tokens_per_step
+        ):
             reason = INELIGIBLE_HISTORY_EXCEEDS_PREFILL_LIMIT
         else:
             reason = ELIGIBLE

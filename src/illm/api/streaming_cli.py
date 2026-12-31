@@ -11,10 +11,11 @@ import stat
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
-from typing import Any, Mapping, TextIO, TypeVar
+from typing import Any, Mapping, NoReturn, TextIO, TypeVar
 
 from illm.canonical import canonical_json_bytes, canonical_json_text
 from illm.domain.errors import EXIT_CODE, EmergencyAbandon, ErrorCode, IllmError
@@ -47,7 +48,15 @@ def add_streaming_commands(
     run.add_argument("--top-p", type=float, default=1.0)
     run.add_argument("--seed", type=int)
     run.add_argument("--add-bos", action=argparse.BooleanOptionalAction, default=None)
-    run.add_argument("--kv-mode", choices=("none", "contiguous"), default="contiguous")
+    run.add_argument("--kv-mode", choices=("none", "contiguous", "paged"), default="contiguous")
+    run.add_argument("--batching-mode", choices=("single_request", "continuous_sync"), default=None)
+    run.add_argument("--prefill", dest="prefill_mode", choices=("full", "chunked"), default=None)
+    run.add_argument("--chunk-size-tokens", type=int, default=None)
+    run.add_argument("--max-step-tokens", type=int, default=None)
+    run.add_argument("--max-prefill-tokens-per-step", type=int, default=None)
+    run.add_argument("--page-size-tokens", type=int, default=None)
+    run.add_argument("--max-kv-pages", type=int, default=None)
+    run.add_argument("--preemption", dest="preemption_mode", choices=("disabled", "recompute"), default=None)
     run.add_argument("--numerical-policy", choices=(
         "candidate-fp32", "candidate-fp16", "candidate-bf16", "legacy-fp32", "legacy-fp16", "legacy-bf16",
     ), help="explicit versioned arithmetic; omission preserves historical C0 diagnostics")
@@ -69,9 +78,24 @@ def add_streaming_commands(
     request.add_argument("--request", required=True)
     request.add_argument("--chrome-trace", type=Path)
 
+    schedule = inspect_commands.add_parser("schedule")
+    schedule.add_argument("capture", type=Path)
+    schedule.add_argument("--show-token-budget", action="store_true")
+    schedule.add_argument("--show-attention-plan", action="store_true")
+
+    workload = subparsers.add_parser("workload")
+    workload_commands = workload.add_subparsers(dest="workload_command", required=True)
+    workload_run = workload_commands.add_parser("run")
+    workload_run.add_argument("workload_json", type=Path)
+    workload_run.add_argument("--model")
+    workload_run.add_argument("--device", default="cpu")
+    workload_run.add_argument("--prefill", dest="prefill_mode", choices=("full", "chunked"), default=None)
+    workload_run.add_argument("--chunk-size-tokens", type=int, default=None)
+    workload_run.add_argument("--capture", type=Path)
+
 
 def dispatch(args: argparse.Namespace) -> int | None:
-    """Dispatch a V0.2 command, or return ``None`` for an unrelated command."""
+    """Dispatch a V0.2+ command, or return ``None`` for an unrelated command."""
 
     if args.command == "run":
         return _run(args)
@@ -79,6 +103,10 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _verify(args)
     if args.command == "inspect" and args.inspect_command == "request":
         return _inspect_request(args)
+    if args.command == "inspect" and args.inspect_command == "schedule":
+        return _inspect_schedule(args)
+    if args.command == "workload" and args.workload_command == "run":
+        return _workload_run(args)
     return None
 
 
@@ -134,6 +162,16 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         type(args.cancel_after_tokens) is not int or args.cancel_after_tokens < 0
     ):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "--cancel-after-tokens must be nonnegative")
+    for flag_name, attr_name in (
+        ("--chunk-size-tokens", "chunk_size_tokens"),
+        ("--max-step-tokens", "max_step_tokens"),
+        ("--max-prefill-tokens-per-step", "max_prefill_tokens_per_step"),
+        ("--page-size-tokens", "page_size_tokens"),
+        ("--max-kv-pages", "max_kv_pages"),
+    ):
+        value = getattr(args, attr_name, None)
+        if value is not None and (type(value) is not int or value < 1):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, f"{flag_name} must be positive")
 
 
 @dataclass(slots=True)
@@ -245,6 +283,20 @@ def _run(args: argparse.Namespace) -> int:
     if policy_selector is not None:
         family, dtype = policy_selector.split("-", 1)
         policy_options["numerical_policy"] = candidate_policy(dtype) if family == "candidate" else legacy_policy(dtype)
+    extra_options: dict[str, Any] = {}
+    for attr_name in (
+        "batching_mode",
+        "prefill_mode",
+        "chunk_size_tokens",
+        "max_step_tokens",
+        "max_prefill_tokens_per_step",
+        "page_size_tokens",
+        "max_kv_pages",
+        "preemption_mode",
+    ):
+        val = getattr(args, attr_name, None)
+        if val is not None:
+            extra_options[attr_name] = val
     engine = Engine(
         model=model,
         device=args.device,
@@ -253,6 +305,7 @@ def _run(args: argparse.Namespace) -> int:
         memory_budget_bytes=args.memory_budget_bytes,
         project_root=None,
         **policy_options,
+        **extra_options,
     )
     controller: _InterruptController | None = None
     previous_handler: Any = None
@@ -474,3 +527,134 @@ def _inspect_request(args: argparse.Namespace) -> int:
         _write_new_json(args.chrome_trace, bundle.chrome_trace())
     print(canonical_json_text(story))
     return 0
+
+
+def _inspect_schedule(args: argparse.Namespace) -> int:
+    from illm.capture.schedule import ScheduleCaptureBundle
+
+    bundle = ScheduleCaptureBundle.open(args.capture)
+    report = bundle.inspection_report(
+        show_token_budget=bool(args.show_token_budget),
+        show_attention_plan=bool(args.show_attention_plan),
+    )
+    print(canonical_json_text(report))
+    return 0
+
+
+def _read_workload_json(path: Path) -> dict[str, Any]:
+    resolved = _plain_output_path(path)
+    if not resolved.is_file():
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "workload JSON file does not exist", {"path": str(path)})
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise IllmError(ErrorCode.INVALID_ARGUMENT, "duplicate JSON key in workload", {"key": key})
+            out[key] = value
+        return out
+
+    def reject_constant(value: str) -> NoReturn:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "non-finite JSON constant in workload", {"value": value})
+
+    try:
+        parsed = json.loads(
+            resolved.read_text(encoding="utf-8"),
+            object_pairs_hook=unique,
+            parse_constant=reject_constant,
+        )
+    except IllmError:
+        raise
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "workload JSON is invalid or unreadable") from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("requests"), list) or not parsed["requests"]:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "workload JSON must be an object with a nonempty requests list")
+    return parsed
+
+
+def _workload_run(args: argparse.Namespace) -> int:
+    if args.chunk_size_tokens is not None and (type(args.chunk_size_tokens) is not int or args.chunk_size_tokens < 1):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--chunk-size-tokens must be positive")
+    workload = _read_workload_json(args.workload_json)
+    engine_cfg = dict(workload.get("engine") or {})
+    if args.prefill_mode is not None:
+        engine_cfg["prefill_mode"] = args.prefill_mode
+        if args.prefill_mode == "full" and args.chunk_size_tokens is None:
+            engine_cfg.pop("chunk_size_tokens", None)
+    if args.chunk_size_tokens is not None:
+        engine_cfg["chunk_size_tokens"] = args.chunk_size_tokens
+    engine_cfg.setdefault("kv_mode", "paged")
+    engine_cfg.setdefault("batching_mode", "continuous_sync")
+
+    model = args.model or str(workload.get("default_model") or "fixture:tiny-decoder")
+    Engine, GenerationRequest, _MetadataChunk, _TokenChunk, _TerminalChunk = _streaming_api()
+    engine = Engine(model=model, device=args.device, **engine_cfg)
+    try:
+        req_specs = workload["requests"]
+
+        def _run_item(idx: int, item: Mapping[str, Any]) -> Any:
+            delay_ms = item.get("arrival_delay_ms", 0)
+            if isinstance(delay_ms, (int, float)) and delay_ms > 0:
+                time.sleep(float(delay_ms) / 1000.0)
+            samp_raw = dict(item.get("sampling") or {})
+            samp = SamplingSpec(
+                mode=str(samp_raw.get("mode", "greedy")),
+                temperature=float(samp_raw.get("temperature", 0.0)),
+                top_k=int(samp_raw.get("top_k", 0)),
+                top_p=float(samp_raw.get("top_p", 1.0)),
+                actual_seed=int(samp_raw.get("actual_seed", 7)),
+            )
+            token_ids_raw = item.get("input_token_ids")
+            token_ids = tuple(int(t) for t in token_ids_raw) if token_ids_raw is not None else None
+            req = GenerationRequest(
+                model_spec_id=engine.model_spec_id,
+                prompt=item.get("prompt"),
+                input_token_ids=token_ids,
+                max_new_tokens=int(item.get("max_new_tokens", 4)),
+                sampling=samp,
+                request_id=str(item.get("request_id", f"workload-req-{idx}")),
+                add_bos=item.get("add_bos"),
+                telemetry="off",
+            )
+            return engine.generate(req)
+
+        with ThreadPoolExecutor(max_workers=max(1, min(len(req_specs), 16))) as pool:
+            futures = [pool.submit(_run_item, idx, item) for idx, item in enumerate(req_specs)]
+            results = [fut.result() for fut in futures]
+
+        capture_manifest_digest: str | None = None
+        if args.capture is not None:
+            manifest = engine.export_schedule_capture(args.capture)
+            capture_manifest_digest = str(manifest["manifest_digest"])
+
+        metrics = engine.metrics()
+        resource_status = engine.resource_status
+        paged_status = engine.paged_status
+        summary = {
+            "schema_version": 1,
+            "workload_id": str(workload.get("workload_id", args.workload_json.stem)),
+            "model": model,
+            "device": engine.device,
+            "prefill_mode": engine_cfg.get("prefill_mode", "full"),
+            "chunk_size_tokens": engine_cfg.get("chunk_size_tokens"),
+            "capture_manifest_digest": capture_manifest_digest,
+            "request_count": len(results),
+            "results": [
+                {
+                    "request_id": res.request_id,
+                    "outcome": res.outcome,
+                    "finish_reason": res.finish_reason,
+                    "input_tokens": len(res.input_token_ids),
+                    "output_tokens": len(res.output_token_ids),
+                    "timings": res.timings,
+                }
+                for res in results
+            ],
+            "metrics": metrics,
+            "resource_status": resource_status,
+            "paged_status": paged_status,
+        }
+        print(canonical_json_text(summary))
+        return 0
+    finally:
+        engine.close(timeout=5.0)

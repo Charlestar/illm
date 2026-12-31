@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "workload_id": "v06-mixed-prefill-demo-v1",
+  "description": "Mixed decode + chunked long-prefill demonstration workload for v0.6.0 (M5a).",
+  "default_model": "fixture:tiny-decoder",
+  "engine": {
+    "kv_mode": "paged",
+    "batching_mode": "continuous_sync",
+    "max_active_sequences": 4,
+    "max_queued_requests": 16,
+    "max_queued_tokens": 1024,
+    "max_step_tokens": 24,
+    "max_prefill_tokens_per_step": 24,
+    "page_size_tokens": 4,
+    "max_kv_pages": 32,
+    "prefill_mode": "chunked",
+    "chunk_size_tokens": 8,
+    "preemption_mode": "recompute",
+    "decode_protection": true,
+    "aging_threshold_steps": 4
+  },
+  "requests": [
+    {
+      "request_id": "decode-short-a",
+      "input_token_ids": [1, 10, 20, 30],
+      "max_new_tokens": 8,
+      "arrival_delay_ms": 0,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 7
+      }
+    },
+    {
+      "request_id": "decode-short-b",
+      "input_token_ids": [1, 40, 50, 60, 70],
+      "max_new_tokens": 8,
+      "arrival_delay_ms": 0,
+      "sampling": {
+        "mode": "sample",
+        "temperature": 0.8,
+        "top_k": 16,
+        "top_p": 0.9,
+        "actual_seed": 11
+      }
+    },
+    {
+      "request_id": "prefill-long-c",
+      "input_token_ids": [1, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31],
+      "max_new_tokens": 4,
+      "arrival_delay_ms": 5,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 19
+      }
+    },
+    {
+      "request_id": "prefill-medium-d",
+      "input_token_ids": [1, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43],
+      "max_new_tokens": 4,
+      "arrival_delay_ms": 10,
+      "sampling": {
+        "mode": "sample",
+        "temperature": 0.9,
+        "top_k": 20,
+        "top_p": 0.95,
+        "actual_seed": 23
+      }
+    }
+  ]
+}

@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from illm.kv_cache import KVLayoutSpec, KVWriteLease, PagedKVLayoutSpec, PagedWriteLease
 from illm.model.paged_attention import (
     AttentionPlanV1,
+    AttentionPlanV2,
     compute_paged_gqa_context,
     compute_paged_gqa_scores,
     gather_paged_kv,
@@ -688,6 +689,213 @@ class IncrementalDecoder:
                 op_hook,
             )
             hidden = reference._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
+
+        hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
+        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        return reference._record("logits", logits, None, op_hook)
+
+    @torch.inference_mode()
+    def forward_paged_mixed(
+        self,
+        input_ids: Tensor,
+        plan: AttentionPlanV2,
+        leases: Sequence[PagedWriteLease],
+        *,
+        op_hook: OpHook | None = None,
+    ) -> Tensor:
+        """Execute one mixed/ragged decode + chunked-prefill/recompute step over PagedKVStore."""
+
+        if not isinstance(self.layout, PagedKVLayoutSpec):
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires PagedKVLayoutSpec")
+        if not isinstance(plan, AttentionPlanV2):
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires AttentionPlanV2")
+        if plan.backend != "mixed_reference_v1":
+            raise ModelError("UNSUPPORTED", f"unsupported AttentionPlanV2 backend: {plan.backend}")
+
+        reference = self.reference
+        spec = reference.spec
+        embedding = reference.canonical_weight("model.embed_tokens.weight")
+        _validate_execution_mode(embedding.device.type)
+        if not leases:
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires at least one PagedWriteLease")
+        store = leases[0]._store
+        if any(lease._store is not store for lease in leases):
+            raise ModelError("INVALID_ARGUMENT", "all leases in forward_paged_mixed must share one PagedKVStore")
+        plan.validate_against(store, leases)
+
+        if input_ids.dtype != torch.int64 or input_ids.ndim != 2 or tuple(input_ids.shape) != (1, plan.padded_query_tokens):
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input_ids must be int64 [1, padded_query_tokens]")
+        if input_ids.device != embedding.device:
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input_ids and model must be on the same device")
+        if max(plan.sequence_lengths) > spec.max_position_embeddings:
+            raise ModelError("RESOURCE_EXHAUSTED", "mixed paged positions exceed model max_position_embeddings")
+
+        valid_tokens = plan.total_valid_query_tokens
+        padded_tokens = plan.padded_query_tokens
+        valid_ids = input_ids[:, :valid_tokens]
+        if bool(((valid_ids < 0) | (valid_ids >= spec.vocab_size)).any().item()):
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input token is outside vocabulary")
+
+        if padded_tokens > valid_tokens:
+            safe_input_ids = input_ids.clone()
+            safe_input_ids[:, valid_tokens:] = 0
+        else:
+            safe_input_ids = input_ids
+
+        pos_list = list(plan.positions)
+        if padded_tokens > valid_tokens:
+            pos_list.extend([0] * (padded_tokens - valid_tokens))
+        positions = torch.tensor([pos_list], dtype=torch.int64, device=embedding.device)
+
+        embedded = F.embedding(safe_input_ids, embedding)
+        if padded_tokens > valid_tokens:
+            embedded[:, valid_tokens:, :] = 0
+        hidden = reference._record("embedding", embedded, None, op_hook)
+        head_dim = spec.head_dim
+
+        for layer in range(spec.num_layers):
+            prefix = f"model.layers.{layer}"
+            op = f"layer.{layer}"
+            residual = hidden
+            norm = reference._record(
+                f"{op}.input_norm",
+                reference._norm(hidden, prefix + ".input_layernorm.weight"),
+                layer,
+                op_hook,
+            )
+            query = reference._linear(norm, prefix + ".self_attn.q_proj", bias=True).view(
+                1, padded_tokens, spec.num_attention_heads, head_dim
+            ).transpose(1, 2)
+            key = reference._linear(norm, prefix + ".self_attn.k_proj", bias=True).view(
+                1, padded_tokens, spec.num_kv_heads, head_dim
+            ).transpose(1, 2)
+            value = reference._linear(norm, prefix + ".self_attn.v_proj", bias=True).view(
+                1, padded_tokens, spec.num_kv_heads, head_dim
+            ).transpose(1, 2)
+            reference._record(f"{op}.q_projection", query, layer, op_hook)
+            reference._record(f"{op}.k_projection", key, layer, op_hook)
+            reference._record(f"{op}.v_projection", value, layer, op_hook)
+            query, key = reference._rope(query, key, positions)
+            reference._record(f"{op}.rope_q", query, layer, op_hook)
+            reference._record(f"{op}.rope_k", key, layer, op_hook)
+
+            context_buf = torch.zeros(
+                (1, spec.num_attention_heads, padded_tokens, head_dim),
+                dtype=query.dtype,
+                device=query.device,
+            )
+            for row in range(plan.num_rows):
+                q_start = plan.query_indptr[row]
+                q_end = plan.query_indptr[row + 1]
+                q_len = plan.query_lengths[row]
+                ctx_before = plan.context_lengths[row]
+                seq_after = plan.sequence_lengths[row]
+
+                row_q = query[:, :, q_start:q_end, :]
+                row_k = key[:, :, q_start:q_end, :]
+                row_v = value[:, :, q_start:q_end, :]
+
+                if ctx_before > 0:
+                    prev_k, prev_v = gather_paged_kv(
+                        store,
+                        plan.block_tables[row],
+                        layer,
+                        ctx_before,
+                        plan.page_size_tokens,
+                        expected_request_id=plan.request_ids[row],
+                    )
+                    all_k = torch.cat((prev_k, row_k), dim=2)
+                    all_v = torch.cat((prev_v, row_v), dim=2)
+                else:
+                    all_k = row_k
+                    all_v = row_v
+
+                leases[row].stage_layer(layer, row_k, row_v)
+
+                if q_len > 1:
+                    q_pos = torch.arange(ctx_before, seq_after, device=hidden.device, dtype=torch.int64)
+                    k_pos = torch.arange(seq_after, device=hidden.device, dtype=torch.int64)
+                    blocked = k_pos.unsqueeze(0) > q_pos.unsqueeze(1)
+                    causal_mask = torch.zeros((q_len, seq_after), device=hidden.device, dtype=hidden.dtype)
+                    causal_mask.masked_fill_(blocked, torch.finfo(hidden.dtype).min)
+                    row_mask: Tensor | None = causal_mask[None, None, :, :]
+                else:
+                    row_mask = None
+
+                raw_scores = compute_paged_gqa_scores(
+                    row_q,
+                    all_k,
+                    row_mask,
+                    head_dim,
+                    spec.num_attention_heads,
+                    spec.num_kv_heads,
+                )
+                if row_mask is not None:
+                    scores = self._record_batch_scores(
+                        f"{op}.row_{row}.attention_scores",
+                        raw_scores,
+                        row_mask,
+                        layer,
+                        op_hook,
+                    )
+                else:
+                    scores = reference._record(f"{op}.row_{row}.attention_scores", raw_scores, layer, op_hook)
+                probs, row_ctx = compute_paged_gqa_context(
+                    scores,
+                    all_v,
+                    row_q.dtype,
+                    spec.num_attention_heads,
+                    spec.num_kv_heads,
+                )
+                if op_hook is not None:
+                    reference._record(f"{op}.row_{row}.attention_probabilities", probs, layer, op_hook)
+                    reference._record(f"{op}.row_{row}.attention_context", row_ctx, layer, op_hook)
+                else:
+                    del probs
+                context_buf[:, :, q_start:q_end, :].copy_(row_ctx)
+
+            context = reference._record(f"{op}.attention_context", context_buf, layer, op_hook)
+            attention = reference._record(
+                f"{op}.attention_output",
+                reference._linear(
+                    context.transpose(1, 2).contiguous().view(1, padded_tokens, -1),
+                    prefix + ".self_attn.o_proj",
+                ),
+                layer,
+                op_hook,
+            )
+            hidden = reference._record(f"{op}.attention_residual", residual + attention, layer, op_hook)
+            residual = hidden
+            norm = reference._record(
+                f"{op}.post_attention_norm",
+                reference._norm(hidden, prefix + ".post_attention_layernorm.weight"),
+                layer,
+                op_hook,
+            )
+            gate = reference._record(
+                f"{op}.mlp_gate",
+                reference._linear(norm, prefix + ".mlp.gate_proj"),
+                layer,
+                op_hook,
+            )
+            up = reference._record(
+                f"{op}.mlp_up",
+                reference._linear(norm, prefix + ".mlp.up_proj"),
+                layer,
+                op_hook,
+            )
+            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
+            mlp = reference._record(
+                f"{op}.mlp_output",
+                reference._linear(product, prefix + ".mlp.down_proj"),
+                layer,
+                op_hook,
+            )
+            next_hidden = residual + mlp
+            if padded_tokens > valid_tokens:
+                next_hidden[:, valid_tokens:, :] = 0
+            hidden = reference._record(f"{op}.mlp_residual", next_hidden, layer, op_hook)
 
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
         logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))

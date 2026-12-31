@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from illm.domain.errors import ErrorCode, IllmError
+from illm.scheduler.continuous import SUPPORTED_PREFILL_MODES
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,8 +21,11 @@ class AdmissionConfig:
     low_watermark_tokens: int = 0
     high_watermark_tokens: int = 0
     retry_after_ms: int = 25
+    prefill_mode: str = "full"
 
     def __post_init__(self) -> None:
+        if self.prefill_mode not in SUPPORTED_PREFILL_MODES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefill_mode: {self.prefill_mode}")
         for name in ("max_active_sequences", "max_step_tokens", "max_prefill_tokens_per_step", "capacity_tokens", "retry_after_ms"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -111,7 +115,7 @@ class HardAdmission:
                 "prompt plus requested output exceeds fixed context",
                 {"capacity_tokens": cfg.capacity_tokens, "requested_tokens": prompt_tokens + max_new_tokens},
             )
-        if prompt_tokens > cfg.max_prefill_tokens_per_step:
+        if cfg.prefill_mode == "full" and prompt_tokens > cfg.max_prefill_tokens_per_step:
             raise IllmError(
                 ErrorCode.CONTEXT_LIMIT_EXCEEDED,
                 "prompt exceeds max_prefill_tokens_per_step without chunking",

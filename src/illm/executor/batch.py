@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Sequence, cast
+from typing import Any, Literal, Sequence, cast
 
 import torch
 from torch import Tensor
@@ -15,17 +15,23 @@ from illm.kv_cache.contiguous import ContiguousSlotPool, KVWriteLease
 from illm.kv_cache.paged import PagedKVStore, PagedWriteLease
 from illm.model.incremental import IncrementalDecoder
 from illm.model.loader import LoadedModel
-from illm.model.paged_attention import AttentionPlanV1, build_attention_plan_v1
+from illm.model.paged_attention import (
+    AttentionPlanV1,
+    AttentionPlanV2,
+    ChunkRangeProtocol,
+    build_attention_plan_v1,
+    build_attention_plan_v2,
+)
 from illm.model.spec import ModelError
 
 
-GroupKind = Literal["decode", "full_prefill"]
+GroupKind = Literal["decode", "full_prefill", "mixed"]
 GroupState = Literal["prepared", "launched", "resolved", "committed", "aborted"]
 
 
 @dataclass(slots=True)
 class PreparedGroup:
-    """Prepared homogeneous batch buffers and KV leases before launch."""
+    """Prepared homogeneous or mixed batch buffers and KV leases before launch."""
 
     group_id: str
     kind: GroupKind
@@ -37,6 +43,8 @@ class PreparedGroup:
     attention_mask: Tensor
     expected_snapshot_version: int
     attention_plan: AttentionPlanV1 | None = None
+    attention_plan_v2: AttentionPlanV2 | None = None
+    chunk_specs: tuple[Any, ...] = ()
     logits: Tensor | None = None
     fence: CompletionFence | None = None
     state: GroupState = "prepared"
@@ -46,12 +54,13 @@ class PreparedGroup:
 
 @dataclass(slots=True)
 class PreparedBatch:
-    """Container for one step's ordered decode and/or full-prefill groups."""
+    """Container for one step's ordered decode, full-prefill, and/or mixed groups."""
 
     step_id: int
     snapshot_version: int
     decode_group: PreparedGroup | None
     prefill_group: PreparedGroup | None
+    mixed_group: PreparedGroup | None = None
 
     @property
     def groups(self) -> tuple[PreparedGroup, ...]:
@@ -60,6 +69,8 @@ class PreparedBatch:
             items.append(self.decode_group)
         if self.prefill_group is not None:
             items.append(self.prefill_group)
+        if self.mixed_group is not None:
+            items.append(self.mixed_group)
         return tuple(items)
 
 
@@ -125,6 +136,8 @@ class BatchedEagerExecutor:
         snapshot_version: int,
     ) -> PreparedGroup:
         self._require_healthy()
+        if kind == "mixed":
+            raise ModelError("INVALID_ARGUMENT", "mixed groups must be prepared via prepare_mixed_group")
         if not request_ids or len(request_ids) != len(contexts):
             raise ModelError("INVALID_ARGUMENT", "batch group request_ids and contexts mismatch")
         if group_id in self._active_groups:
@@ -244,6 +257,107 @@ class BatchedEagerExecutor:
                     lease.abort(fence)
             raise
 
+    def prepare_mixed_group(
+        self,
+        *,
+        group_id: str,
+        chunk_specs: Sequence[ChunkRangeProtocol],
+        token_slices: Sequence[tuple[int, ...]],
+        snapshot_version: int,
+        padding_tokens: int = 0,
+    ) -> PreparedGroup:
+        self._require_healthy()
+        if not isinstance(self.pool, PagedKVStore):
+            raise ModelError("UNSUPPORTED", "prepare_mixed_group requires PagedKVStore")
+        specs = tuple(chunk_specs)
+        if not specs or len(specs) != len(token_slices):
+            raise ModelError("INVALID_ARGUMENT", "mixed group chunk_specs and token_slices mismatch")
+        if not isinstance(group_id, str) or not group_id:
+            raise ModelError("INVALID_ARGUMENT", "group_id must be a nonempty string")
+        if group_id in self._active_groups:
+            raise ModelError("INVALID_ARGUMENT", f"duplicate active group_id: {group_id}")
+        if type(snapshot_version) is not int or snapshot_version < 0:
+            raise ModelError("INVALID_ARGUMENT", "snapshot_version must be nonnegative")
+        if type(padding_tokens) is not int or padding_tokens < 0:
+            raise ModelError("INVALID_ARGUMENT", "padding_tokens must be nonnegative")
+
+        leases: list[PagedWriteLease] = []
+        query_tokens_list: list[tuple[int, ...]] = []
+        try:
+            for spec, q_tokens in zip(specs, token_slices):
+                if not isinstance(q_tokens, tuple) or len(q_tokens) != spec.query_len or len(q_tokens) < 1:
+                    raise ModelError(
+                        "INVALID_ARGUMENT",
+                        "mixed token_slice must be a tuple matching ChunkRangeSpec.query_len",
+                    )
+                if spec.end_token != spec.start_token + spec.query_len:
+                    raise ModelError(
+                        "INVALID_ARGUMENT",
+                        "ChunkRangeSpec end_token must equal start_token + query_len",
+                    )
+                table = self.pool.table_for(spec.request_id)
+                if table.valid_tokens != spec.start_token:
+                    raise ModelError(
+                        "EXECUTION_STATE_UNKNOWN",
+                        "PageTable valid_tokens differs from ChunkRangeSpec.start_token",
+                        field="start_token",
+                    )
+                if table.table_version != spec.expected_table_version:
+                    raise ModelError(
+                        "EXECUTION_STATE_UNKNOWN",
+                        "stale PageTable version vs ChunkRangeSpec.expected_table_version",
+                        field="expected_table_version",
+                    )
+                lease = self.pool.begin_write(
+                    table,
+                    q_tokens,
+                    expected_table_version=spec.expected_table_version,
+                )
+                leases.append(lease)
+                query_tokens_list.append(q_tokens)
+
+            total_valid = sum(len(q) for q in query_tokens_list)
+            padded_query_tokens = total_valid + padding_tokens
+            attention_plan_v2 = build_attention_plan_v2(
+                leases,
+                specs,
+                page_size_tokens=self.pool.layout.page_size_tokens,
+                padded_query_tokens=padded_query_tokens,
+            )
+
+            flat_tokens = [tok for q in query_tokens_list for tok in q] + [0] * padding_tokens
+            input_ids = torch.tensor([flat_tokens], dtype=torch.int64, device=self._device)
+            flat_positions = list(attention_plan_v2.positions) + [0] * padding_tokens
+            position_ids = torch.tensor([flat_positions], dtype=torch.int64, device=self._device)
+            attention_mask = torch.tensor(
+                [list(attention_plan_v2.valid_token_mask)],
+                dtype=torch.bool,
+                device=self._device,
+            )
+
+            group = PreparedGroup(
+                group_id=group_id,
+                kind="mixed",
+                request_ids=tuple(spec.request_id for spec in specs),
+                query_lengths=tuple(spec.query_len for spec in specs),
+                leases=tuple(leases),
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                expected_snapshot_version=snapshot_version,
+                attention_plan=None,
+                attention_plan_v2=attention_plan_v2,
+                chunk_specs=specs,
+            )
+            self._active_groups[group_id] = group
+            return group
+        except BaseException:
+            fence = ImmediateFence()
+            for lease in leases:
+                if lease.state == "staged":
+                    lease.abort(fence)
+            raise
+
     def rollback_prepared(self, group: PreparedGroup) -> None:
         """Roll back a prepared group that was never launched (e.g. stale snapshot)."""
         if group.state != "prepared":
@@ -264,7 +378,15 @@ class BatchedEagerExecutor:
         execution_started = False
         try:
             execution_started = True
-            if isinstance(self.pool, PagedKVStore):
+            if group.kind == "mixed":
+                if not isinstance(self.pool, PagedKVStore) or group.attention_plan_v2 is None:
+                    raise ModelError("INVALID_ARGUMENT", "mixed group requires PagedKVStore and AttentionPlanV2")
+                logits = self.incremental.forward_paged_mixed(
+                    group.input_ids,
+                    group.attention_plan_v2,
+                    cast(tuple[PagedWriteLease, ...], group.leases),
+                )
+            elif isinstance(self.pool, PagedKVStore):
                 assert group.attention_plan is not None
                 logits = self.incremental.forward_paged_batch(
                     group.input_ids,
@@ -376,14 +498,27 @@ class BatchedEagerExecutor:
         if group.fence.succeeded is not True:
             raise ModelError("EXECUTION_FAILED", "batch fence completed with failure")
 
-        # Extract each request's last valid logit row logits[b, q_len - 1, :]
+        # Extract each request's last valid logit row
         rows: list[tuple[float, ...]] = []
         logits_cpu = group.logits.detach().float().cpu()
-        for row_idx, q_len in enumerate(group.query_lengths):
-            values = logits_cpu[row_idx, q_len - 1].tolist()
-            row_tuple = tuple(float(v) for v in values)
-            rows.append(row_tuple)
-            group.resolved_rows[row_idx] = row_tuple
+        if group.kind == "mixed":
+            plan = group.attention_plan_v2
+            if plan is None:
+                raise ModelError("INVALID_ARGUMENT", "mixed group is missing AttentionPlanV2")
+            for row_idx in range(plan.num_rows):
+                idx = plan.query_indptr[row_idx + 1] - 1
+                if not (0 <= idx < plan.total_valid_query_tokens and plan.valid_token_mask[idx] is True):
+                    raise ModelError("EXECUTION_STATE_UNKNOWN", "mixed group valid_token_mask check failed")
+                values = logits_cpu[0, idx].tolist()
+                row_tuple = tuple(float(v) for v in values)
+                rows.append(row_tuple)
+                group.resolved_rows[row_idx] = row_tuple
+        else:
+            for row_idx, q_len in enumerate(group.query_lengths):
+                values = logits_cpu[row_idx, q_len - 1].tolist()
+                row_tuple = tuple(float(v) for v in values)
+                rows.append(row_tuple)
+                group.resolved_rows[row_idx] = row_tuple
         group.host_logits = tuple(rows)
         group.state = "resolved"
         return group.host_logits
