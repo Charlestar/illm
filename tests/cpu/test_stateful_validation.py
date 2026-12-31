@@ -18,6 +18,12 @@ from illm.domain.errors import ErrorCode, IllmError
 from illm.executor import EagerExecutor, ExecutionTicket
 from illm.model import LoadedModel, ModelError, load_model
 from illm.model.validation import FIXED_PROMPTS
+from illm.numerical_contracts import (
+    DISTRIBUTION_EVALUATION_MODE,
+    TensorTolerance,
+    distribution_tolerances,
+    tensor_tolerances,
+)
 from illm.sampling import SamplingSpec
 
 
@@ -359,4 +365,105 @@ def test_formal_manifest_bound_run_self_verifies_complete_marker(
     with pytest.raises(IllmError) as development_only:
         validator.verify_stateful_output(output, require_formal=False)
     assert development_only.value.code is ErrorCode.CAPTURE_CORRUPT
+
+
+def test_compare_logits_strict_fp32_vs_distribution_gate() -> None:
+    fp32_tol, _ = tensor_tolerances("fp32")
+    bf16_tol, _ = tensor_tolerances("bf16")
+    bf16_dist = distribution_tolerances("bf16")
+
+    expected = (10.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0)
+    # Perturb index 1 by +0.15 (> bf16 elementwise atol=0.0625 + 0.02*2 = 0.1025),
+    # while keeping softmax distribution and top-10 ordering tightly aligned.
+    slightly_shifted = (10.0, 2.15, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0)
+
+    strict_fp32 = validator._compare_logits(expected, slightly_shifted, fp32_tol)
+    assert strict_fp32["status"] == "fail"
+    assert strict_fp32["reason"] == "outside_frozen_tolerance"
+    assert strict_fp32["mismatch_count"] == 1
+    assert strict_fp32["first_mismatch_index"] == 1
+    assert "evaluation_mode" not in strict_fp32
+
+    dist_result = validator._compare_logits(
+        expected,
+        slightly_shifted,
+        bf16_tol,
+        distribution_tolerance=bf16_dist,
+    )
+    assert dist_result["evaluation_mode"] == DISTRIBUTION_EVALUATION_MODE
+    assert dist_result["status"] == "pass"
+    assert dist_result["reason"] is None
+    assert dist_result["mismatch_count"] == 0
+    assert dist_result["first_mismatch_index"] is None
+    assert dist_result["kl_divergence"] <= bf16_dist.kl_divergence_max
+    assert dist_result["cosine_similarity"] >= bf16_dist.cosine_similarity_min
+    assert dist_result["top_k_overlap"] >= bf16_dist.top_k_overlap_min
+    assert dist_result["top1_exact"] is True
+    assert dist_result["legacy_elementwise"]["status"] == "fail"
+    assert dist_result["legacy_elementwise"]["mismatch_count"] == 1
+    assert dist_result["legacy_elementwise"]["first_mismatch_index"] == 1
+
+    top1_flipped = (2.0, 10.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0)
+    failed_dist = validator._compare_logits(
+        expected,
+        top1_flipped,
+        bf16_tol,
+        distribution_tolerance=bf16_dist,
+    )
+    assert failed_dist["status"] == "fail"
+    assert failed_dist["reason"] == "outside_distribution_gate"
+    assert failed_dist["top1_exact"] is False
+    assert failed_dist["mismatch_count"] == 1
+
+
+def test_real_bf16_distribution_gate_runs_and_verifies_on_synthetic_real_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from illm.model.reference import ReferenceDecoder
+    from illm.model.spec import SupportedModelSpec
+
+    base = load_model(project_root=ROOT)
+    raw_config = json.loads((ROOT / "fixtures" / "tiny-decoder" / "config.json").read_text(encoding="utf-8"))
+    bf16_spec = SupportedModelSpec.from_hf_config(
+        raw_config,
+        model_revision=base.spec.model_revision,
+        tokenizer_revision=base.spec.tokenizer_revision,
+        runtime_dtype="bf16",
+    )
+    bf16_weights = {name: base.reference.canonical_weight(name).detach().clone() for name in base.spec.tensor_shapes()}
+    bf16_ref = ReferenceDecoder(bf16_spec, bf16_weights, device="cpu")
+    synthetic_real = LoadedModel(
+        spec=bf16_spec,
+        weight_manifest=base.weight_manifest,
+        reference=bf16_ref,
+        tokenizer=base.tokenizer,
+        assets_directory=base.assets_directory,
+        fixture_id=None,
+        max_context_tokens=base.max_context_tokens,
+    )
+    monkeypatch.setattr(validator, "load_model", lambda *a, **kw: synthetic_real)
+
+    output = tmp_path / "real-bf16-smoke"
+    report = validator.run_validation(
+        "configs/models/v0_2.yaml",
+        device="cpu",
+        output=output,
+        scope="real-smoke",
+        development_no_manifest=True,
+    )
+    assert report["status"] == "pass"
+    assert report["target"] == "real"
+    assert report["scope"] == "real-smoke"
+    assert report["identity"]["runtime_dtype"] == "bf16"
+    assert report["identity"]["distribution_tolerance"]["profile_id"] == "real-bf16-distribution-v1"
+    assert report["contract"]["evaluation_mode"] == DISTRIBUTION_EVALUATION_MODE
+    assert validator.verify_stateful_output(output, require_formal=False) == report
+
+    fixed = _read(output / "raw" / "fixed-prompts.json")
+    assert len(fixed["cases"]) == 20
+    first_logits = fixed["cases"][0]["steps"][0]["logits"]
+    assert first_logits["evaluation_mode"] == DISTRIBUTION_EVALUATION_MODE
+    assert first_logits["top1_exact"] is True
+    assert "legacy_elementwise" in first_logits
 

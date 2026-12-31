@@ -121,6 +121,27 @@ class SpecTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "INVALID_MODEL_CONFIG")
             self.assertEqual(raised.exception.field, "config.json")
 
+    def test_v02_real_model_configs_declare_pinned_inventory(self) -> None:
+        expected = {
+            "v0_2.yaml": "bf16",
+            "v0_2_fp16.yaml": "fp16",
+            "v0_2_fp32.yaml": "fp32",
+        }
+        baseline = json.loads((ROOT / "configs" / "models" / "v0_2.yaml").read_text(encoding="utf-8"))
+        for filename, dtype in expected.items():
+            with self.subTest(filename=filename, dtype=dtype):
+                config_path = ROOT / "configs" / "models" / filename
+                self.assertTrue(config_path.is_file())
+                profile = json.loads(config_path.read_text(encoding="utf-8"))
+                self.assertEqual(profile["model_id"], "Qwen/Qwen2.5-0.5B")
+                self.assertEqual(profile["model_revision"], "060db6499f32faf8b98477b0a26969ef7d8b9987")
+                self.assertEqual(profile["tokenizer_revision"], "060db6499f32faf8b98477b0a26969ef7d8b9987")
+                self.assertEqual(profile["runtime_dtype"], dtype)
+                self.assertEqual(profile["max_context_tokens"], 512)
+                self.assertEqual(profile["minimum_gpu_memory_bytes"], 6442450944)
+                self.assertEqual(profile["minimum_compute_capability"], [8, 0])
+                self.assertEqual(profile["artifacts"], baseline["artifacts"])
+
 
 class TokenizerTests(unittest.TestCase):
     def test_unicode_roundtrip_and_byte_boundaries(self) -> None:

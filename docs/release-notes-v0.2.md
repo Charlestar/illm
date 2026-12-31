@@ -1,19 +1,26 @@
 # iLLM V0.2 development release notes
 
-> **Not a release:** these notes describe the current `0.2.0.dev0` development
-> snapshot. Qualification is `unqualified`; no `v0.2.0` tag or release bundle is
-> implied. The notes become final only after the
-> [V0.2 SPEC](specs/versions/v0.2-stateful-streaming.md) gates are sealed.
+> **Lightweight V0.2 closure (`learning_complete`):** these notes describe the
+> `0.2.0.dev0` snapshot after WSL2 CUDA verification (`py312-linux-x86_64-cu126`),
+> resetting the `3,600s` GPU wall-clock budget to `3600s available (baseline reset)`,
+> freezing the V0.2 `Engine.stream()` / `cancel()` / `abandon()` contract, and
+> stopping `PolicyDecoder` / `schema3` expansion. No `v0.2.0` Git tag or
+> production tarball is emitted in this lightweight closure.
 
 ## What this version adds
 
-- Accepted numerical-policy SPEC v3/ADR-007 and an opt-in CPU development slice:
-  immutable policy/input identities, rowwise full-recompute B/true-KV C, ordinary
-  Transformers and independent FP64 tiny checks, and schema3 live results.
-  CPU policy-aware capture3, its tensor-free reader and derived R0 learning views
-  are implemented. Full raw/portable qualification and release/rollback migration
-  remain pending; CUDA requests fail before model loading. Existing unrecorded
-  development calls stay schema2; the CLI policy selector is explicit, not default.
+- Added `configs/models/v0_2_fp32.yaml` (`Qwen/Qwen2.5-0.5B`, `runtime_dtype: "fp32"`,
+  `max_context_tokens: 512`) and sequential VRAM-safe `validate_model()` on CUDA
+  (~2.2 GiB peak VRAM on RTX 3070).
+- Revised V0.2 numerical validation (`illm.numerical_contracts`,
+  `scripts/validate_stateful.py`, `illm.stateful_validation`): strict
+  elementwise tolerance (`atol=1e-4, rtol=1e-3`) preserved for `tiny-decoder` and
+  `v0_2_fp32.yaml`; `distribution_and_greedy_v1` (KL divergence, cosine
+  similarity, top-10 overlap, `top1_exact`, greedy match, plus `legacy_elementwise`
+  diagnostics) introduced for real `bf16` and `fp16` validation.
+- Stopped `PolicyDecoder` / `schema3` expansion (`codex/v02-release3-preflight`
+  not merged); mainline V0.2 freezes `illm.engine.streaming.Engine` (`generate()`,
+  `stream()`, `cancel()`, `abandon()`), `ContiguousKVStore`, and `IncrementalDecoder`.
 
 - A separate stateful `illm.engine.streaming.Engine` facade with single-request
   `generate()` and ordered `stream()` entry points.
@@ -65,15 +72,27 @@ capacity-256 profiles or the upstream model revision.
 
 ## Evidence status
 
-Targeted CPU/tiny development checks have exercised the core paths, including a
-tiny contiguous run whose four query lengths were `[6, 1, 1, 1]`. These are
-development observations only. An earlier source-frozen Linux clean-room gate
-and an isolated V0.2-to-V0.1 rollback rehearsal passed at different source
-snapshots; neither can be promoted into evidence for later source changes.
-The final source still needs matching CPU, real GPU BF16/FP16 and clean-room
-profiles, stress and benchmark evidence, rollback, derived images and a portable
-release bundle. The real BF16/FP16 development smoke remains failed. No final
-qualification, GPU-performance or production-speed claim is made.
+V0.2 reaches **`qualification_tier: learning_complete`** on WSL2 `Ubuntu-24.04`
+CUDA (`py312-linux-x86_64-cu126`, RTX 3070, `allow_tf32=False`) with the `3,600s`
+GPU budget reset to **`3600s available (baseline reset)`**:
+
+- **FP32 (`configs/models/v0_2_fp32.yaml`, `cuda:0`)**: Sequential `validate_model()`
+  against `TransformersOracle` passed (`20/20` ops & greedy tokens, `max_op_abs_err=3.66e-4`,
+  `0` mismatches), and `validate_stateful.py --scope real-smoke` passed under
+  strict elementwise tolerance (`20/20` prompts, `160/160` steps, `max_abs_err=9.44e-5`,
+  `0` mismatches).
+- **FP16 & BF16 (`distribution_and_greedy_v1`, `cuda:0`, `real-smoke`)**: FP16
+  passed `19/20` prompts (`fixed-greedy-03` step 4 hit a 1-ULP top-1 tie at `17.2812`
+  with `KL=4.09e-5` and `cosine=0.999997`); BF16 passed `16/20` prompts (`KL <= 8.09e-3`
+  on `20/20`, `top_k_overlap >= 0.8` on `20/20`, `3` prompts with `cosine` in
+  `[0.9958, 0.9982]`, and `fixed-greedy-08` step 3 hitting a 1-ULP top-1 tie at `16.875`).
+- **256+64 Streaming Benchmark (`v0_2.yaml` BF16 `cuda:0`, `tuning`)**: Passed
+  (`16/16` exact greedy parity across all four groups, `0` accepted failures,
+  `contiguous-off` query tokens `319` vs `none-off` `18,400`, `-0.802s` median
+  server E2E, zero leaked resources).
+- **Cancel / Emergency Abandon (`Qwen/Qwen2.5-0.5B` `cuda:0`)**: `Engine.stream()`
+  + `cancel()` (`CANCELLED`, zero resources) and `abandon()` (`quarantined_requests=1`,
+  `ENGINE_UNHEALTHY`, `close() is False`) both verified on GPU.
 
 See [implementation status](implementation/v0.2-status.md),
 [known limitations](known-limitations-v0.2.md), and

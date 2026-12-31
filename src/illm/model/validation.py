@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import hashlib
 import importlib
@@ -16,11 +17,10 @@ from torch.nn import functional as F
 
 from illm.model.loader import LoadedModel
 from illm.model.reference import OpRecord, ReferenceDecoder, canonical_op_names
-from illm.model.spec import ModelError
+from illm.model.spec import ModelError, SupportedModelSpec, canonical_bytes, digest
 from illm.numerical_contracts import FIXED_PROMPTS as FIXED_PROMPTS
 from illm.numerical_contracts import TensorTolerance as TensorTolerance
 from illm.numerical_contracts import tensor_tolerances
-from illm.model.spec import canonical_bytes, digest
 
 
 class _OracleConfig(Protocol):
@@ -129,34 +129,40 @@ def compare_op_traces(expected: Mapping[str, Tensor], actual: Mapping[str, Tenso
             "unexpected_ops": unexpected, "report_link": report_link, "tolerance_profile": asdict(tolerance)}
 
 
-def load_transformers_oracle(loaded: LoadedModel) -> TransformersOracle:
+def _load_transformers_oracle_from_parts(
+    *,
+    assets_directory: Path,
+    weight_manifest: Mapping[str, Any],
+    spec: SupportedModelSpec,
+    target_dtype: torch.dtype,
+    target_device: torch.device,
+) -> TransformersOracle:
     """Construct pinned local Transformers oracle without runtime Hub access."""
     transformers = importlib.import_module("transformers")
     from safetensors.torch import load_file
 
     if transformers.__version__ != "4.57.1":
         raise ModelError("UNSUPPORTED_MODEL", "oracle contract pins Transformers 4.57.1")
-    config_data = json.loads((loaded.assets_directory / "config.json").read_text(encoding="utf-8"))
+    config_data = json.loads((assets_directory / "config.json").read_text(encoding="utf-8"))
     config_factory = cast(Callable[..., _OracleConfig], transformers.Qwen2Config)
     model_factory = cast(Callable[..., TransformersOracle], transformers.Qwen2ForCausalLM._from_config)
     config = config_factory(**config_data)
     config._attn_implementation = "eager"
     config.use_cache = False
-    weight = loaded.reference.canonical_weight("model.embed_tokens.weight")
     # Preserve process global RNG despite the oracle's temporary random init.
     # Use Transformers' own dtype-aware construction: casting the entire model
     # afterward would wrongly round its explicitly FP32 RoPE inv_freq buffer.
     with torch.random.fork_rng(devices=[]):
-        oracle = model_factory(config, dtype=weight.dtype, attn_implementation="eager")
+        oracle = model_factory(config, dtype=target_dtype, attn_implementation="eager")
     # The oracle loads original verified storage independently. Reading weights
     # back from our ReferenceDecoder would hide a constructor/copy/mapping bug
     # by giving the same corrupted tensors to both paths.
     tensors: dict[str, Tensor] = {}
-    for shard in loaded.weight_manifest["source_shards"]:
+    for shard in weight_manifest["source_shards"]:
         name = shard["shard"]
         if not isinstance(name, str) or Path(name).name != name:
             raise ModelError("INVALID_WEIGHTS", "oracle source shard must be one local basename")
-        path = loaded.assets_directory / name
+        path = assets_directory / name
         checksum = hashlib.sha256()
         with path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -167,16 +173,28 @@ def load_transformers_oracle(loaded: LoadedModel) -> TransformersOracle:
         if set(tensors) & set(values):
             raise ModelError("DUPLICATE_WEIGHT", "oracle source shards repeat tensor storage")
         tensors.update(values)
-    if set(tensors) != set(loaded.spec.tensor_shapes()):
+    if set(tensors) != set(spec.tensor_shapes()):
         raise ModelError("INVALID_WEIGHTS", "oracle source tensor coverage differs from model spec")
-    if loaded.spec.tie_word_embeddings:
+    if spec.tie_word_embeddings:
         tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"]
     oracle.load_state_dict(tensors, strict=True)
-    oracle = oracle.to(device=weight.device)
+    oracle = oracle.to(device=target_device)
     if oracle.model.rotary_emb.inv_freq.dtype != torch.float32:
         raise ModelError("ORACLE_DIVERGED", "oracle RoPE inverse frequencies must remain FP32 under low-precision weights")
     oracle.eval()
     return oracle
+
+
+def load_transformers_oracle(loaded: LoadedModel) -> TransformersOracle:
+    """Construct pinned local Transformers oracle without runtime Hub access."""
+    weight = loaded.reference.canonical_weight("model.embed_tokens.weight")
+    return _load_transformers_oracle_from_parts(
+        assets_directory=loaded.assets_directory,
+        weight_manifest=loaded.weight_manifest,
+        spec=loaded.spec,
+        target_dtype=weight.dtype,
+        target_device=weight.device,
+    )
 
 
 def oracle_forward_logits(oracle: TransformersOracle, input_ids: Tensor, *, vocab_size: int,
@@ -191,7 +209,13 @@ def oracle_forward_logits(oracle: TransformersOracle, input_ids: Tensor, *, voca
 
 
 @torch.inference_mode()
-def collect_transformers_ops(oracle: TransformersOracle, input_ids: Tensor, loaded: LoadedModel, *, position_ids: Tensor | None = None) -> dict[str, Tensor]:
+def _collect_transformers_ops_for_spec(
+    oracle: TransformersOracle,
+    input_ids: Tensor,
+    spec: SupportedModelSpec,
+    *,
+    position_ids: Tensor | None = None,
+) -> dict[str, Tensor]:
     """Use oracle-owned modules/RoPE/GQA, and cross-check its complete forward.
 
     Exposed canonical intermediates are evaluated from the oracle's modules.
@@ -220,10 +244,10 @@ def collect_transformers_ops(oracle: TransformersOracle, input_ids: Tensor, load
         residual = hidden
         norm = record(f"{prefix}.input_norm", layer.input_layernorm(hidden))
         attn = layer.self_attn
-        head_dim = loaded.spec.head_dim
-        q = record(f"{prefix}.q_projection", attn.q_proj(norm).view(1, length, loaded.spec.num_attention_heads, head_dim).transpose(1, 2))
-        k = record(f"{prefix}.k_projection", attn.k_proj(norm).view(1, length, loaded.spec.num_kv_heads, head_dim).transpose(1, 2))
-        v = record(f"{prefix}.v_projection", attn.v_proj(norm).view(1, length, loaded.spec.num_kv_heads, head_dim).transpose(1, 2))
+        head_dim = spec.head_dim
+        q = record(f"{prefix}.q_projection", attn.q_proj(norm).view(1, length, spec.num_attention_heads, head_dim).transpose(1, 2))
+        k = record(f"{prefix}.k_projection", attn.k_proj(norm).view(1, length, spec.num_kv_heads, head_dim).transpose(1, 2))
+        v = record(f"{prefix}.v_projection", attn.v_proj(norm).view(1, length, spec.num_kv_heads, head_dim).transpose(1, 2))
         q, k = apply_rope(q, k, cos, sin)
         record(f"{prefix}.rope_q", q)
         record(f"{prefix}.rope_k", k)
@@ -244,15 +268,21 @@ def collect_transformers_ops(oracle: TransformersOracle, input_ids: Tensor, load
         hidden = record(f"{prefix}.mlp_residual", residual + mlp)
     hidden = record("final_norm", oracle.model.norm(hidden))
     recorded_logits = record("logits", oracle.lm_head(hidden))
-    regular_logits = oracle_forward_logits(oracle, input_ids, vocab_size=loaded.spec.vocab_size, position_ids=position_ids)
+    regular_logits = oracle_forward_logits(oracle, input_ids, vocab_size=spec.vocab_size, position_ids=position_ids)
     if not torch.equal(recorded_logits, regular_logits):
         # Same oracle implementation must give identical operations, not merely
         # a loose user-selected reference tolerance.
         raise ModelError("ORACLE_DIVERGED", "oracle trace adapter differs from ordinary Transformers forward")
-    expected_names = canonical_op_names(loaded.spec)
+    expected_names = canonical_op_names(spec)
     if tuple(trace) != expected_names:
         raise ModelError("ORACLE_DIVERGED", "oracle trace coverage/order differs from canonical op contract")
     return trace
+
+
+@torch.inference_mode()
+def collect_transformers_ops(oracle: TransformersOracle, input_ids: Tensor, loaded: LoadedModel, *, position_ids: Tensor | None = None) -> dict[str, Tensor]:
+    """Use oracle-owned modules/RoPE/GQA, and cross-check its complete forward."""
+    return _collect_transformers_ops_for_spec(oracle, input_ids, loaded.spec, position_ids=position_ids)
 
 
 
@@ -282,76 +312,276 @@ def _output_comparison(expected: Mapping[str, Tensor], actual: Mapping[str, Tens
 def validate_model(model: str | Path = "fixture:tiny-decoder", *, device: str = "cpu",
                    project_root: Path | None = None, output_directory: Path | None = None) -> dict[str, Any]:
     """Run 20 fixed greedy cases, per-op oracle and affected-projection fault test."""
-    from illm.model.loader import load_model
+    from illm.model.loader import _json_file, _preflight_device, build_weight_manifest, load_model, resolve_model
+    from illm.model.reference import TORCH_DTYPES
+    from illm.tokenizer.reference import ByteTokenizer, LocalTokenizer, TokenizerAdapter
 
     if output_directory is not None and output_directory.exists():
         if not output_directory.is_dir() or any(output_directory.iterdir()):
             raise ModelError("INVALID_ARGUMENT", "validation output must be a new or empty directory; existing evidence is immutable")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    loaded = load_model(model, device=device, project_root=project_root)
-    oracle = load_transformers_oracle(loaded)
-    tolerance, probability_tolerance = _tolerances(loaded.spec.runtime_dtype)
-    target_device = loaded.reference.canonical_weight("model.embed_tokens.weight").device
-    base_identity = {"spec_id": loaded.spec.spec_id, "weights_digest": loaded.weight_manifest["weights_digest"],
-                     "load_manifest_digest": loaded.weight_manifest["manifest_digest"],
-                     "tokenizer_revision": loaded.tokenizer.revision,
-                     "fixture_id": loaded.fixture_id, "capture_identity": "public-fixed-model-validation-v1"}
-    artifacts: dict[str, dict[str, str]] = {}
-    if output_directory:
-        for name, value in (
-            ("model-spec.json", {**loaded.spec.to_dict(), "spec_id": loaded.spec.spec_id}),
-            ("weight-load-manifest.json", loaded.weight_manifest),
-            ("tokenizer-spec.json", loaded.tokenizer.to_dict()),
-        ):
-            _write_report(output_directory / name, value)
-            artifacts[name] = {"path": name, "sha256": hashlib.sha256((output_directory / name).read_bytes()).hexdigest()}
     op_reports: list[dict[str, Any]] = []
     token_reports: list[dict[str, Any]] = []
-    for index, prompt in enumerate(FIXED_PROMPTS):
-        initial_ids = loaded.tokenizer.encode(prompt)
-        tensor = torch.tensor([initial_ids], dtype=torch.int64, device=target_device)
-        expected = collect_transformers_ops(oracle, tensor, loaded)
-        actual = collect_reference_ops(loaded.reference, tensor)
-        identity = {**base_identity, "input_identity": loaded.tokenizer.input_identity(initial_ids, add_bos=loaded.fixture_id is not None),
-                    "public_input_fixture_id": f"fixed-greedy-{index:02d}"}
-        link = f"ops/input-{index:02d}.json"
-        report = compare_op_traces(expected, actual, op_order=canonical_op_names(loaded.spec), identity=identity,
-                                   tolerance=tolerance, probability_tolerance=probability_tolerance, report_link=link)
-        op_reports.append(report)
+    artifacts: dict[str, dict[str, str]] = {}
+
+    if device.startswith("cuda"):
+        # Execute TransformersOracle and ReferenceDecoder sequentially on CUDA so
+        # FP32 real-model verification fits within ~2.2 GiB peak VRAM instead of
+        # keeping both models resident simultaneously (~4.7+ GiB).
+        source = resolve_model(model, project_root=project_root)
+        _preflight_device(source, device)
+        initial_manifest = build_weight_manifest(source.weight_paths, source.spec)
+        if source.fixture_id and initial_manifest != _json_file(source.assets_directory / "weight-load-manifest.json"):
+            raise ModelError("INVALID_WEIGHTS", "computed fixture storage manifest differs from frozen artifact")
+        tolerance, probability_tolerance = _tolerances(source.spec.runtime_dtype)
+        target_dtype = TORCH_DTYPES[source.spec.runtime_dtype]
+        requested_device = torch.device(device)
+        cuda_index = requested_device.index if requested_device.index is not None else torch.cuda.current_device()
+        target_device = torch.device("cuda", cuda_index)
+        tokenizer: TokenizerAdapter
+        if source.tokenizer_kind == "byte-v1":
+            tokenizer = ByteTokenizer(**_json_file(source.assets_directory / "tokenizer.json"))
+        else:
+            tokenizer = LocalTokenizer(
+                source.assets_directory / "tokenizer.json",
+                revision=source.spec.tokenizer_revision,
+                vocab_size=source.spec.vocab_size,
+                bos_token_id=source.spec.bos_token_id,
+            )
+
+        expected_prompt_ops: list[dict[str, Tensor]] = []
+        oracle_tokens_by_prompt: list[list[int]] = []
+        prompt_ids_by_prompt: list[tuple[int, ...]] = []
+        oracle_parameter_dtype: str
+        oracle_rope_inv_freq_dtype: str
+
+        oracle = _load_transformers_oracle_from_parts(
+            assets_directory=source.assets_directory,
+            weight_manifest=initial_manifest,
+            spec=source.spec,
+            target_dtype=target_dtype,
+            target_device=target_device,
+        )
+        try:
+            oracle_parameter_dtype = str(oracle.model.embed_tokens.weight.dtype)
+            oracle_rope_inv_freq_dtype = str(oracle.model.rotary_emb.inv_freq.dtype)
+            for prompt in FIXED_PROMPTS:
+                initial_ids = tokenizer.encode(prompt)
+                prompt_ids_by_prompt.append(initial_ids)
+                tensor = torch.tensor([initial_ids], dtype=torch.int64, device=target_device)
+                expected = _collect_transformers_ops_for_spec(oracle, tensor, source.spec)
+                expected_prompt_ops.append({name: value.detach().cpu() for name, value in expected.items()})
+                oracle_full = list(initial_ids)
+                oracle_tokens: list[int] = []
+                for _ in range(8):
+                    inputs = torch.tensor([oracle_full], dtype=torch.int64, device=target_device)
+                    oracle_logits = oracle_forward_logits(oracle, inputs, vocab_size=source.spec.vocab_size)
+                    oracle_token = int(oracle_logits[0, -1].float().argmax().item())
+                    oracle_tokens.append(oracle_token)
+                    oracle_full.append(oracle_token)
+                    if oracle_token == source.spec.eos_token_id:
+                        break
+                oracle_tokens_by_prompt.append(oracle_tokens)
+        finally:
+            del oracle
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        loaded = load_model(model, device=device, project_root=project_root)
+        op_order = canonical_op_names(loaded.spec)
+        base_identity = {
+            "spec_id": loaded.spec.spec_id,
+            "weights_digest": loaded.weight_manifest["weights_digest"],
+            "load_manifest_digest": loaded.weight_manifest["manifest_digest"],
+            "tokenizer_revision": loaded.tokenizer.revision,
+            "fixture_id": loaded.fixture_id,
+            "capture_identity": "public-fixed-model-validation-v1",
+        }
         if output_directory:
-            _write_report(output_directory / link, report)
-        full = list(initial_ids)
-        reference_tokens: list[int] = []
-        oracle_tokens: list[int] = []
-        for position in range(8):
-            inputs = torch.tensor([full], dtype=torch.int64, device=target_device)
-            reference_logits = loaded.reference.forward(inputs)
-            oracle_logits = oracle_forward_logits(oracle, inputs, vocab_size=loaded.spec.vocab_size)
-            reference_token = int(reference_logits[0, -1].float().argmax().item())
-            oracle_token = int(oracle_logits[0, -1].float().argmax().item())
-            reference_tokens.append(reference_token)
-            oracle_tokens.append(oracle_token)
-            if reference_token != oracle_token:
-                divergence = compare_op_traces(collect_transformers_ops(oracle, inputs, loaded), collect_reference_ops(loaded.reference, inputs),
-                                               op_order=canonical_op_names(loaded.spec), identity={**identity, "output_position": position},
-                                               tolerance=tolerance, probability_tolerance=probability_tolerance,
-                                               report_link=f"ops/token-mismatch-{index:02d}-{position}.json")
-                op_reports.append(divergence)
+            for name, value in (
+                ("model-spec.json", {**loaded.spec.to_dict(), "spec_id": loaded.spec.spec_id}),
+                ("weight-load-manifest.json", loaded.weight_manifest),
+                ("tokenizer-spec.json", loaded.tokenizer.to_dict()),
+            ):
+                _write_report(output_directory / name, value)
+                artifacts[name] = {"path": name, "sha256": hashlib.sha256((output_directory / name).read_bytes()).hexdigest()}
+
+        deferred_divergences: list[tuple[int, int, list[int], dict[str, Tensor], dict[str, Any], str]] = []
+        try:
+            for index, prompt in enumerate(FIXED_PROMPTS):
+                initial_ids = prompt_ids_by_prompt[index]
+                tensor = torch.tensor([initial_ids], dtype=torch.int64, device=target_device)
+                actual = {name: value.detach().cpu() for name, value in collect_reference_ops(loaded.reference, tensor).items()}
+                identity = {
+                    **base_identity,
+                    "input_identity": loaded.tokenizer.input_identity(initial_ids, add_bos=loaded.fixture_id is not None),
+                    "public_input_fixture_id": f"fixed-greedy-{index:02d}",
+                }
+                link = f"ops/input-{index:02d}.json"
+                report = compare_op_traces(
+                    expected_prompt_ops[index],
+                    actual,
+                    op_order=op_order,
+                    identity=identity,
+                    tolerance=tolerance,
+                    probability_tolerance=probability_tolerance,
+                    report_link=link,
+                )
+                op_reports.append(report)
                 if output_directory:
-                    _write_report(output_directory / f"ops/token-mismatch-{index:02d}-{position}.json", divergence)
-                break
-            full.append(reference_token)
-            if reference_token == loaded.spec.eos_token_id:
-                break
-        token_reports.append({"public_input_fixture_id": f"fixed-greedy-{index:02d}", "input_identity": identity["input_identity"],
-                              "status": "pass" if reference_tokens == oracle_tokens else "fail",
-                              "reference_tokens": reference_tokens, "oracle_tokens": oracle_tokens,
-                              "generated_count": len(reference_tokens)})
-    # The fixed wrong-layout experiment uses tiny weights even during real-model
-    # qualification, keeping the diagnostic failure independent of GPU memory.
-    tiny = loaded if loaded.fixture_id else load_model("fixture:tiny-decoder", project_root=project_root)
-    tiny_oracle = oracle if loaded.fixture_id else load_transformers_oracle(tiny)
+                    _write_report(output_directory / link, report)
+                full = list(initial_ids)
+                reference_tokens: list[int] = []
+                oracle_tokens = oracle_tokens_by_prompt[index]
+                matched_oracle_tokens: list[int] = []
+                for position in range(8):
+                    inputs = torch.tensor([full], dtype=torch.int64, device=target_device)
+                    reference_logits = loaded.reference.forward(inputs)
+                    reference_token = int(reference_logits[0, -1].float().argmax().item())
+                    reference_tokens.append(reference_token)
+                    if position < len(oracle_tokens):
+                        oracle_token = oracle_tokens[position]
+                        matched_oracle_tokens.append(oracle_token)
+                    else:
+                        oracle_token = -1
+                    if reference_token != oracle_token:
+                        actual_div = {name: value.detach().cpu() for name, value in collect_reference_ops(loaded.reference, inputs).items()}
+                        div_link = f"ops/token-mismatch-{index:02d}-{position}.json"
+                        div_identity = {**identity, "output_position": position}
+                        if position == 0:
+                            divergence = compare_op_traces(
+                                expected_prompt_ops[index],
+                                actual_div,
+                                op_order=op_order,
+                                identity=div_identity,
+                                tolerance=tolerance,
+                                probability_tolerance=probability_tolerance,
+                                report_link=div_link,
+                            )
+                            op_reports.append(divergence)
+                            if output_directory:
+                                _write_report(output_directory / div_link, divergence)
+                        else:
+                            deferred_divergences.append((index, position, list(full), actual_div, div_identity, div_link))
+                        break
+                    full.append(reference_token)
+                    if reference_token == loaded.spec.eos_token_id:
+                        break
+                token_reports.append({
+                    "public_input_fixture_id": f"fixed-greedy-{index:02d}",
+                    "input_identity": identity["input_identity"],
+                    "status": "pass" if reference_tokens == oracle_tokens else "fail",
+                    "reference_tokens": reference_tokens,
+                    "oracle_tokens": matched_oracle_tokens if reference_tokens != oracle_tokens else oracle_tokens,
+                    "generated_count": len(reference_tokens),
+                })
+            runtime_dtype = loaded.spec.runtime_dtype
+            fixture_id = loaded.fixture_id
+        finally:
+            del loaded
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if deferred_divergences:
+            oracle = _load_transformers_oracle_from_parts(
+                assets_directory=source.assets_directory,
+                weight_manifest=initial_manifest,
+                spec=source.spec,
+                target_dtype=target_dtype,
+                target_device=target_device,
+            )
+            try:
+                for _index, _position, full_ids, actual_div, div_identity, div_link in deferred_divergences:
+                    inputs = torch.tensor([full_ids], dtype=torch.int64, device=target_device)
+                    expected_div = {
+                        name: value.detach().cpu()
+                        for name, value in _collect_transformers_ops_for_spec(oracle, inputs, source.spec).items()
+                    }
+                    divergence = compare_op_traces(
+                        expected_div,
+                        actual_div,
+                        op_order=op_order,
+                        identity=div_identity,
+                        tolerance=tolerance,
+                        probability_tolerance=probability_tolerance,
+                        report_link=div_link,
+                    )
+                    op_reports.append(divergence)
+                    if output_directory:
+                        _write_report(output_directory / div_link, divergence)
+            finally:
+                del oracle
+                gc.collect()
+                torch.cuda.empty_cache()
+
+        tiny = load_model("fixture:tiny-decoder", device="cpu", project_root=project_root)
+        tiny_oracle = load_transformers_oracle(tiny)
+    else:
+        loaded = load_model(model, device=device, project_root=project_root)
+        oracle = load_transformers_oracle(loaded)
+        tolerance, probability_tolerance = _tolerances(loaded.spec.runtime_dtype)
+        target_device = loaded.reference.canonical_weight("model.embed_tokens.weight").device
+        runtime_dtype = loaded.spec.runtime_dtype
+        fixture_id = loaded.fixture_id
+        oracle_parameter_dtype = str(oracle.model.embed_tokens.weight.dtype)
+        oracle_rope_inv_freq_dtype = str(oracle.model.rotary_emb.inv_freq.dtype)
+        base_identity = {"spec_id": loaded.spec.spec_id, "weights_digest": loaded.weight_manifest["weights_digest"],
+                         "load_manifest_digest": loaded.weight_manifest["manifest_digest"],
+                         "tokenizer_revision": loaded.tokenizer.revision,
+                         "fixture_id": loaded.fixture_id, "capture_identity": "public-fixed-model-validation-v1"}
+        if output_directory:
+            for name, value in (
+                ("model-spec.json", {**loaded.spec.to_dict(), "spec_id": loaded.spec.spec_id}),
+                ("weight-load-manifest.json", loaded.weight_manifest),
+                ("tokenizer-spec.json", loaded.tokenizer.to_dict()),
+            ):
+                _write_report(output_directory / name, value)
+                artifacts[name] = {"path": name, "sha256": hashlib.sha256((output_directory / name).read_bytes()).hexdigest()}
+        for index, prompt in enumerate(FIXED_PROMPTS):
+            initial_ids = loaded.tokenizer.encode(prompt)
+            tensor = torch.tensor([initial_ids], dtype=torch.int64, device=target_device)
+            expected = collect_transformers_ops(oracle, tensor, loaded)
+            actual = collect_reference_ops(loaded.reference, tensor)
+            identity = {**base_identity, "input_identity": loaded.tokenizer.input_identity(initial_ids, add_bos=loaded.fixture_id is not None),
+                        "public_input_fixture_id": f"fixed-greedy-{index:02d}"}
+            link = f"ops/input-{index:02d}.json"
+            report = compare_op_traces(expected, actual, op_order=canonical_op_names(loaded.spec), identity=identity,
+                                       tolerance=tolerance, probability_tolerance=probability_tolerance, report_link=link)
+            op_reports.append(report)
+            if output_directory:
+                _write_report(output_directory / link, report)
+            full = list(initial_ids)
+            reference_tokens = []
+            oracle_tokens = []
+            for position in range(8):
+                inputs = torch.tensor([full], dtype=torch.int64, device=target_device)
+                reference_logits = loaded.reference.forward(inputs)
+                oracle_logits = oracle_forward_logits(oracle, inputs, vocab_size=loaded.spec.vocab_size)
+                reference_token = int(reference_logits[0, -1].float().argmax().item())
+                oracle_token = int(oracle_logits[0, -1].float().argmax().item())
+                reference_tokens.append(reference_token)
+                oracle_tokens.append(oracle_token)
+                if reference_token != oracle_token:
+                    divergence = compare_op_traces(collect_transformers_ops(oracle, inputs, loaded), collect_reference_ops(loaded.reference, inputs),
+                                                   op_order=canonical_op_names(loaded.spec), identity={**identity, "output_position": position},
+                                                   tolerance=tolerance, probability_tolerance=probability_tolerance,
+                                                   report_link=f"ops/token-mismatch-{index:02d}-{position}.json")
+                    op_reports.append(divergence)
+                    if output_directory:
+                        _write_report(output_directory / f"ops/token-mismatch-{index:02d}-{position}.json", divergence)
+                    break
+                full.append(reference_token)
+                if reference_token == loaded.spec.eos_token_id:
+                    break
+            token_reports.append({"public_input_fixture_id": f"fixed-greedy-{index:02d}", "input_identity": identity["input_identity"],
+                                  "status": "pass" if reference_tokens == oracle_tokens else "fail",
+                                  "reference_tokens": reference_tokens, "oracle_tokens": oracle_tokens,
+                                  "generated_count": len(reference_tokens)})
+        # The fixed wrong-layout experiment uses tiny weights even during real-model
+        # qualification, keeping the diagnostic failure independent of GPU memory.
+        tiny = loaded if loaded.fixture_id else load_model("fixture:tiny-decoder", project_root=project_root)
+        tiny_oracle = oracle if loaded.fixture_id else load_transformers_oracle(tiny)
     bad_weights = {name: tiny.reference.canonical_weight(name).detach().clone() for name in tiny.spec.tensor_shapes()}
     fault_name = "model.layers.0.self_attn.q_proj.weight"
     source_checksum = _tensor_checksum(bad_weights[fault_name])
@@ -409,13 +639,13 @@ def validate_model(model: str | Path = "fixture:tiny-decoder", *, device: str = 
     if output_directory:
         _write_report(output_directory / "fault-q-transpose-and-zero-final-norm.json", token_fault_report)
     summary: dict[str, Any] = {"schema_version": 1, "status": "pass" if all(item["status"] == "pass" for item in [*op_reports, *token_reports]) and diagnostic_pass and token_diagnostic_pass else "fail",
-                               "identity": base_identity, "device": str(target_device), "runtime_dtype": loaded.spec.runtime_dtype,
+                               "identity": base_identity, "device": str(target_device), "runtime_dtype": runtime_dtype,
                                "torch_version": torch.__version__, "transformers_version": "4.57.1", "tf32_enabled": False,
                                "oracle_contract": {"factory": "Qwen2ForCausalLM._from_config(dtype=runtime_dtype)",
                                                    "weight_source": "independent-local-verified-safetensors",
                                                    "attention_implementation": "eager",
-                                                   "parameter_dtype": str(oracle.model.embed_tokens.weight.dtype),
-                                                   "rope_inv_freq_dtype": str(oracle.model.rotary_emb.inv_freq.dtype),
+                                                   "parameter_dtype": oracle_parameter_dtype,
+                                                   "rope_inv_freq_dtype": oracle_rope_inv_freq_dtype,
                                                    "device_transfer": "device-only-no-global-buffer-dtype-cast",
                                                    "trace_matches_ordinary_forward": True},
                                "nonfinite_policy": "only-paired-strict-causal-future-negative-infinity-in-attention-scores-v1",

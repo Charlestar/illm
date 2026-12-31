@@ -15,7 +15,14 @@ from typing import Any, Mapping, NoReturn, Sequence, cast
 
 from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
 from illm.domain.errors import ErrorCode, IllmError
-from illm.numerical_contracts import FIXED_PROMPTS, tensor_tolerances as _tolerances
+from illm.numerical_contracts import (
+    DISTRIBUTION_EVALUATION_MODE,
+    FIXED_PROMPTS,
+    DistributionTolerance,
+    distribution_tolerances,
+    tensor_tolerances as _tolerances,
+    uses_distribution_gate,
+)
 from illm.sampling import SamplingSpec
 
 
@@ -117,8 +124,66 @@ def _same(actual: object, expected: object) -> bool:
     return canonical_json_bytes(actual) == canonical_json_bytes(expected)
 
 
+def _verify_logits_record(
+    logits: Mapping[str, Any],
+    *,
+    suite_id: str,
+    distribution_tolerance: DistributionTolerance | None,
+) -> None:
+    if (
+        logits.get("status") != "pass"
+        or logits.get("reason") is not None
+        or type(logits.get("expected_values")) is not int
+        or logits.get("expected_values", 0) <= 0
+        or not _same(logits.get("actual_values"), logits.get("expected_values"))
+        or not _finite_nonnegative(logits.get("max_absolute_error"))
+        or not _finite_nonnegative(logits.get("max_relative_error"))
+        or not _same(logits.get("mismatch_count"), 0)
+        or logits.get("first_mismatch_index") is not None
+    ):
+        _fail(ErrorCode.CAPTURE_CORRUPT, f"{suite_id} step logits contract is invalid")
+    if distribution_tolerance is None:
+        if logits.get("evaluation_mode") is not None or "legacy_elementwise" in logits:
+            _fail(ErrorCode.CAPTURE_CORRUPT, f"{suite_id} strict elementwise logits cannot use distribution mode")
+        return
+    kl = logits.get("kl_divergence")
+    cosine = logits.get("cosine_similarity")
+    top_k_overlap = logits.get("top_k_overlap")
+    legacy = logits.get("legacy_elementwise")
+    if (
+        logits.get("evaluation_mode") != DISTRIBUTION_EVALUATION_MODE
+        or not _finite_nonnegative(kl)
+        or float(cast(int | float, kl)) > distribution_tolerance.kl_divergence_max
+        or type(cosine) not in {int, float}
+        or not math.isfinite(float(cast(int | float, cosine)))
+        or not (distribution_tolerance.cosine_similarity_min <= float(cast(int | float, cosine)) <= 1.0 + 1e-12)
+        or not _finite_nonnegative(top_k_overlap)
+        or not (distribution_tolerance.top_k_overlap_min <= float(cast(int | float, top_k_overlap)) <= 1.0)
+        or not _same(logits.get("top_k"), distribution_tolerance.top_k)
+        or (distribution_tolerance.require_top1_exact and logits.get("top1_exact") is not True)
+        or type(logits.get("top1_exact")) is not bool
+        or not isinstance(legacy, dict)
+        or type(legacy.get("mismatch_count")) is not int
+        or legacy["mismatch_count"] < 0
+        or (
+            legacy.get("first_mismatch_index") is not None
+            and (type(legacy.get("first_mismatch_index")) is not int or legacy["first_mismatch_index"] < 0)
+        )
+        or not _finite_nonnegative(legacy.get("max_absolute_error"))
+        or not _finite_nonnegative(legacy.get("max_relative_error"))
+        or (legacy.get("reason") is not None and not isinstance(legacy.get("reason"), str))
+    ):
+        _fail(ErrorCode.CAPTURE_CORRUPT, f"{suite_id} distribution logits gate contract is invalid")
+
+
 def _verified_case_records(
-    raw: Mapping[str, Any], *, suite_id: str, scope: str, expected_count: int, fixed: bool,
+    raw: Mapping[str, Any],
+    *,
+    suite_id: str,
+    scope: str,
+    expected_count: int,
+    fixed: bool,
+    distribution_tolerance: DistributionTolerance | None = None,
 ) -> list[dict[str, Any]]:
     cases_value = raw.get("cases")
     if (
@@ -221,15 +286,6 @@ def _verified_case_records(
                 or not _same(step.get("kv_valid_after"), expected_after)
                 or not _same(step.get("fence_complete"), {"none": True, "contiguous": True})
                 or not isinstance(logits, dict)
-                or logits.get("status") != "pass"
-                or logits.get("reason") is not None
-                or type(logits.get("expected_values")) is not int
-                or logits.get("expected_values", 0) <= 0
-                or not _same(logits.get("actual_values"), logits.get("expected_values"))
-                or not _finite_nonnegative(logits.get("max_absolute_error"))
-                or not _finite_nonnegative(logits.get("max_relative_error"))
-                or not _same(logits.get("mismatch_count"), 0)
-                or logits.get("first_mismatch_index") is not None
                 or not isinstance(chosen, dict)
                 or not _same(chosen.get("none"), generated[position])
                 or not _same(chosen.get("contiguous"), generated[position])
@@ -242,6 +298,11 @@ def _verified_case_records(
                              {"none": expected_addresses[: position + 1], "contiguous": expected_addresses[: position + 1]})
             ):
                 _fail(ErrorCode.CAPTURE_CORRUPT, f"{suite_id} step contract is invalid")
+            _verify_logits_record(
+                logits,
+                suite_id=suite_id,
+                distribution_tolerance=distribution_tolerance,
+            )
             finish = step.get("finish")
             if not isinstance(finish, dict) or finish.get("none") != finish.get("contiguous"):
                 _fail(ErrorCode.CAPTURE_CORRUPT, f"{suite_id} finish facts differ")
@@ -321,6 +382,16 @@ def _verify_report_semantics(
         != asdict(probability_tolerance)
     ):
         _fail(ErrorCode.CAPTURE_CORRUPT, "stateful report tolerance differs from the frozen profile")
+    if uses_distribution_gate(cast(str, target), cast(str, runtime_dtype)):
+        expected_dist = asdict(distribution_tolerances(cast(str, runtime_dtype)))
+        if (
+            contract.get("evaluation_mode") != DISTRIBUTION_EVALUATION_MODE
+            or identity.get("distribution_tolerance") != expected_dist
+        ):
+            _fail(ErrorCode.CAPTURE_CORRUPT, "stateful report distribution gate contract differs from frozen profile")
+    else:
+        if contract.get("evaluation_mode") is not None or "distribution_tolerance" in identity:
+            _fail(ErrorCode.CAPTURE_CORRUPT, "strict elementwise report cannot declare distribution gate fields")
     greedy, sampled = _sampling_specs()
     expected_specs = {
         "greedy": greedy.to_dict(),
@@ -425,12 +496,21 @@ def verify_stateful_output(output: Path, *, require_formal: bool | None = None) 
     expected = {"differential": 50 if scope == "full" else 0, "fixed_greedy": 20}
     if scope not in SCOPES or report.get("expected_counts") != expected or report.get("actual_counts") != expected:
         _fail(ErrorCode.CAPTURE_CORRUPT, "stateful validation scope/counts are invalid")
+    target = report.get("target")
+    identity_obj = report.get("identity")
+    runtime_dtype = identity_obj.get("runtime_dtype") if isinstance(identity_obj, dict) else None
+    dist_tolerance = (
+        distribution_tolerances(runtime_dtype)
+        if isinstance(target, str) and isinstance(runtime_dtype, str) and uses_distribution_gate(target, runtime_dtype)
+        else None
+    )
     differential_cases = _verified_case_records(
         differential,
         suite_id="illm.v02.stateful.full-differential.v1",
         scope=cast(str, scope),
         expected_count=expected["differential"],
         fixed=False,
+        distribution_tolerance=dist_tolerance,
     )
     fixed_cases = _verified_case_records(
         fixed,
@@ -438,6 +518,7 @@ def verify_stateful_output(output: Path, *, require_formal: bool | None = None) 
         scope=cast(str, scope),
         expected_count=expected["fixed_greedy"],
         fixed=True,
+        distribution_tolerance=dist_tolerance,
     )
     if (
         differential.get("suite_digest") != sha256_json({key: value for key, value in differential.items() if key != "suite_digest"})

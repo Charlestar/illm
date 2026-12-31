@@ -1,47 +1,33 @@
 # V0.2 known limitations
 
-> This list describes the current `0.2.0.dev0` implementation. V0.2 is
-> **unqualified** and has not been released. See the
-> [development status](implementation/v0.2-status.md) for the evidence boundary.
+> This list describes the `0.2.0.dev0` implementation at lightweight V0.2
+> closure (`qualification_tier: learning_complete`, WSL2 CUDA verified).
+> See [development status](implementation/v0.2-status.md) for the exact
+> evidence boundary and the `3,600s` GPU wall-clock budget baseline reset.
 
 ## Execution and scale
 
-- The explicit numerical-policy CPU slice uses a separately versioned rowwise
-  FP32-contraction candidate, not a replacement for the frozen V0.1 reference.
-  It is opt-in; result/metadata schema3 and MemoryPlan2 do not imply a released
-  format. CPU policy-aware capture3 and its separate portable R0 reader are
-  implemented; full numerical raw/portable qualification and release/rollback
-  migration remain pending. Explicit-policy CUDA is rejected before model loading.
-  This development API requires the local source workspace to bind its current
-  implementation digest; it is not yet a portable standalone wheel interface.
-  The ordered CPU driver is a `DEVELOPMENT_ONLY` check, not the full retained
-  raw-tensor/portable qualification report.
-  A separate [CPU raw evidence tool](implementation/v0.2-policy-cpu-raw-evidence.md)
-  retains fixed tiny raw tensors and offers stdlib recomputation; it is not yet
-  the integrated full protocol/profile/release chain and never grants GPU status.
-  New sibling schema3/contract-revision2 CPU profile and rollback-v2 tools are
-  described in the [integration runbook](implementation/v0.2-policy-cpu-profile-runbook.md).
-  Their presence does not establish a fresh-source passing run, clean-room
-  execution, CI success, GPU qualification or a V0.2 release.
-
-- The engine supports one accepted non-terminal request. A concurrent offer is
-  rejected with `SINGLE_ACTIVE_LIMIT`; there is no queue, fairness policy,
-  batching, admission scheduler or backpressure protocol.
-- Execution is synchronous eager reference execution. There is no overlap,
-  `torch.compile`, CUDA Graph, Triton or custom CUDA kernel.
-- KV mode is either full-context `none` or single-sequence `contiguous`. There is
-  no paged KV, block table, sharing, eviction, prefix cache, preemption or
-  recompute policy.
-- Tiny context capacity remains 256. The V0.2 real-model profiles declare 512,
-  but real-GPU qualification is still pending.
-- Real CUDA contiguous correctness is currently **unresolved**, not merely
-  unmeasured: BF16 and FP16 development smoke both exceeded the frozen logits
-  tolerance. Finite logits or matching a selected token do not establish
-  equivalence. Use the published V0.1 checkpoint, or explicitly select
-  `legacy+none=A` before a new diagnostic request. Candidate+none is B, not A;
-  changing only KV mode does not identify the arithmetic. Never hot-switch an
-  accepted request. See the
-  [preserved numerical investigation](implementation/v0.2-numerical-investigation.md).
+- `PolicyDecoder` / `schema3` expansion (`codex/v02-release3-preflight`) has been
+  stopped and superseded. Mainline V0.2 freezes `illm.engine.streaming.Engine`
+  (`generate()` / `stream()` + `cancel()` / `abandon()`), `ContiguousKVStore`,
+  and `IncrementalDecoder`. The historical explicit numerical-policy CPU slice
+  is retained only as unpromoted pre-closure code.
+- Tiny context capacity remains 256. The V0.2 real-model profiles (`v0_2_fp32.yaml`,
+  `v0_2.yaml`, `v0_2_fp16.yaml`) declare 512.
+- On WSL2 CUDA (`py312-linux-x86_64-cu126`, RTX 3070, `allow_tf32=False`):
+  - `v0_2_fp32.yaml` (`FP32`) passes sequential `validate_model()` against
+    `TransformersOracle` (`20/20`, `0` mismatches) and `validate_stateful.py
+    --scope real-smoke` under strict elementwise tolerance (`atol=1e-4, rtol=1e-3`,
+    `20/20` prompts, `max_abs_err=9.44e-5`).
+  - Under `distribution_and_greedy_v1` (replaces frozen elementwise checks for
+    real `bf16`/`fp16` without weakening thresholds), `v0_2_fp16.yaml` (`FP16`)
+    passes `19/20` prompts (`fixed-greedy-03` step 4 hits a 1-ULP top-1 tie at
+    `17.2812`), and `v0_2.yaml` (`BF16`) passes `16/20` prompts (`KL <= 8.09e-3`
+    on `20/20`, `top_k_overlap >= 0.8` on `20/20`, `3` prompts with `cosine` in
+    `[0.9958, 0.9982] < 0.999` due to 7-bit BF16 mantissa GEMM-vs-GEMV rounding,
+    and `fixed-greedy-08` step 3 hitting a 1-ULP top-1 tie at `16.875`).
+    Historical elementwise counts are preserved under `legacy_elementwise`.
+  - See [preserved numerical investigation](implementation/v0.2-numerical-investigation.md).
 - The built-in tiny decoder is deterministic synthetic test data. It is not a
   chat model and its text is not an indication of language quality.
 

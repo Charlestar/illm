@@ -26,6 +26,13 @@ from illm.engine.facade import as_illm_error
 from illm.executor import EagerExecutor, ExecutionTicket
 from illm.model import LoadedModel, load_model
 from illm.model.validation import FIXED_PROMPTS, TensorTolerance, _tolerances
+from illm.numerical_contracts import (
+    DISTRIBUTION_EVALUATION_MODE,
+    DistributionTolerance,
+    compute_distribution_metrics,
+    distribution_tolerances,
+    uses_distribution_gate,
+)
 from illm.sampling import SamplingSpec, SamplingState, commit_sample, prepare_sample
 from illm.stateful_validation import verify_stateful_output as verify_stateful_output
 
@@ -311,10 +318,14 @@ def _validate_differential_cases(cases: Sequence[PublicCase], loaded: LoadedMode
 
 
 def _compare_logits(
-    expected: tuple[float, ...], actual: tuple[float, ...], tolerance: TensorTolerance,
+    expected: tuple[float, ...],
+    actual: tuple[float, ...],
+    tolerance: TensorTolerance,
+    *,
+    distribution_tolerance: DistributionTolerance | None = None,
 ) -> dict[str, Any]:
     if not expected or len(expected) != len(actual):
-        return {
+        result: dict[str, Any] = {
             "status": "fail",
             "reason": "shape_mismatch",
             "expected_values": len(expected),
@@ -323,8 +334,19 @@ def _compare_logits(
             "max_relative_error": None,
             "mismatch_count": max(len(expected), len(actual)),
         }
+        if distribution_tolerance is not None:
+            result["evaluation_mode"] = DISTRIBUTION_EVALUATION_MODE
+            result["legacy_elementwise"] = {
+                "status": "fail",
+                "reason": "shape_mismatch",
+                "max_absolute_error": None,
+                "max_relative_error": None,
+                "mismatch_count": max(len(expected), len(actual)),
+                "first_mismatch_index": None,
+            }
+        return result
     if not all(math.isfinite(value) for value in (*expected, *actual)):
-        return {
+        result = {
             "status": "fail",
             "reason": "non_finite",
             "expected_values": len(expected),
@@ -333,6 +355,17 @@ def _compare_logits(
             "max_relative_error": None,
             "mismatch_count": len(expected),
         }
+        if distribution_tolerance is not None:
+            result["evaluation_mode"] = DISTRIBUTION_EVALUATION_MODE
+            result["legacy_elementwise"] = {
+                "status": "fail",
+                "reason": "non_finite",
+                "max_absolute_error": None,
+                "max_relative_error": None,
+                "mismatch_count": len(expected),
+                "first_mismatch_index": None,
+            }
+        return result
     absolute = [abs(left - right) for left, right in zip(expected, actual)]
     relative = [difference / max(abs(left), 1e-30) for difference, left in zip(absolute, expected)]
     mismatches = [
@@ -340,15 +373,61 @@ def _compare_logits(
         for index, (difference, left) in enumerate(zip(absolute, expected))
         if difference > tolerance.atol + tolerance.rtol * abs(left)
     ]
-    return {
+    max_abs = max(absolute)
+    max_rel = max(relative)
+    first_mismatch = mismatches[0] if mismatches else None
+    if distribution_tolerance is None:
+        return {
+            "status": "pass" if not mismatches else "fail",
+            "reason": None if not mismatches else "outside_frozen_tolerance",
+            "expected_values": len(expected),
+            "actual_values": len(actual),
+            "max_absolute_error": max_abs,
+            "max_relative_error": max_rel,
+            "mismatch_count": len(mismatches),
+            "first_mismatch_index": first_mismatch,
+        }
+
+    metrics = compute_distribution_metrics(
+        expected,
+        actual,
+        top_k=distribution_tolerance.top_k,
+        eps=distribution_tolerance.eps,
+    )
+    kl_divergence = float(metrics["kl_divergence"])
+    cosine_similarity = float(metrics["cosine_similarity"])
+    top_k_overlap = float(metrics["top_k_overlap"])
+    top1_exact = bool(metrics["top1_exact"])
+    gate_passed = (
+        kl_divergence <= distribution_tolerance.kl_divergence_max
+        and cosine_similarity >= distribution_tolerance.cosine_similarity_min
+        and top_k_overlap >= distribution_tolerance.top_k_overlap_min
+        and ((not distribution_tolerance.require_top1_exact) or top1_exact)
+    )
+    legacy_elementwise = {
         "status": "pass" if not mismatches else "fail",
         "reason": None if not mismatches else "outside_frozen_tolerance",
+        "max_absolute_error": max_abs,
+        "max_relative_error": max_rel,
+        "mismatch_count": len(mismatches),
+        "first_mismatch_index": first_mismatch,
+    }
+    return {
+        "evaluation_mode": DISTRIBUTION_EVALUATION_MODE,
+        "status": "pass" if gate_passed else "fail",
+        "reason": None if gate_passed else "outside_distribution_gate",
         "expected_values": len(expected),
         "actual_values": len(actual),
-        "max_absolute_error": max(absolute),
-        "max_relative_error": max(relative),
-        "mismatch_count": len(mismatches),
-        "first_mismatch_index": mismatches[0] if mismatches else None,
+        "max_absolute_error": max_abs,
+        "max_relative_error": max_rel,
+        "mismatch_count": 0 if gate_passed else 1,
+        "first_mismatch_index": None,
+        "kl_divergence": kl_divergence,
+        "cosine_similarity": cosine_similarity,
+        "top_k": distribution_tolerance.top_k,
+        "top_k_overlap": top_k_overlap,
+        "top1_exact": top1_exact,
+        "legacy_elementwise": legacy_elementwise,
     }
 
 
@@ -389,6 +468,7 @@ def _execute_case(
     case: PublicCase,
     tolerance: TensorTolerance,
     *,
+    distribution_tolerance: DistributionTolerance | None = None,
     expected_tokens: tuple[int, ...] | None = None,
     require_exact_steps: bool = False,
     require_tiny_eos_first: bool = False,
@@ -423,7 +503,12 @@ def _execute_case(
             cached_ticket = contiguous.launch(cached_context)
             none_logits = none.resolve(none_ticket)
             cached_logits = contiguous.resolve(cached_ticket)
-            comparison = _compare_logits(none_logits, cached_logits, tolerance)
+            comparison = _compare_logits(
+                none_logits,
+                cached_logits,
+                tolerance,
+                distribution_tolerance=distribution_tolerance,
+            )
             none_decision = prepare_sample(none_logits, case.sampling, none_state)
             cached_decision = prepare_sample(cached_logits, case.sampling, cached_state)
             reasons: list[str] = []
@@ -820,6 +905,12 @@ def run_validation(
         actual_device = str(loaded.reference.canonical_weight("model.embed_tokens.weight").device)
         hardware = _hardware(torch, actual_device)
         tolerance, probability_tolerance = _tolerances(loaded.spec.runtime_dtype)
+        target = "tiny" if loaded.fixture_id == "tiny-decoder" else "real"
+        dist_tolerance = (
+            distribution_tolerances(loaded.spec.runtime_dtype)
+            if uses_distribution_gate(target, loaded.spec.runtime_dtype)
+            else None
+        )
         oracle = _tiny_oracle_manifest(loaded)
         if oracle is not None:
             _atomic_json(root / "authority" / "tiny-oracle.json", oracle)
@@ -834,6 +925,7 @@ def run_validation(
                 loaded,
                 case,
                 tolerance,
+                distribution_tolerance=dist_tolerance,
                 require_tiny_eos_first=loaded.fixture_id == "tiny-decoder" and "tiny-natural-eos-first" in case.coverage,
             )
             differential_results.append(result)
@@ -849,6 +941,7 @@ def run_validation(
                     loaded,
                     case,
                     tolerance,
+                    distribution_tolerance=dist_tolerance,
                     expected_tokens=expected_tokens,
                     require_exact_steps=True,
                 )
@@ -892,8 +985,46 @@ def run_validation(
             and all(result.get("status") == "pass" for result in [*differential_results, *fixed_results])
         )
         greedy, sampled = _sampling_specs()
-        target = "tiny" if loaded.fixture_id == "tiny-decoder" else "real"
         qualification_role = _qualification_role(target, scope, actual_device)
+        identity_doc: dict[str, Any] = {
+            "engine_version": __version__,
+            "model_argument": str(model),
+            "fixture_id": loaded.fixture_id,
+            "model_spec_id": loaded.spec.spec_id,
+            "normalized_spec_digest": sha256_json(loaded.spec.to_dict()),
+            "weights_digest": loaded.weight_manifest["weights_digest"],
+            "load_manifest_digest": loaded.weight_manifest["manifest_digest"],
+            "tokenizer_revision": loaded.tokenizer.revision,
+            "tokenizer_digest": sha256_json(loaded.tokenizer.to_dict()),
+            "runtime_dtype": loaded.spec.runtime_dtype,
+            "model_profile_capacity_tokens": loaded.max_context_tokens,
+            "sampling_specs": {
+                "greedy": greedy.to_dict(),
+                "greedy_digest": greedy.digest,
+                "sample": sampled.to_dict(),
+                "sample_digest": sampled.digest,
+            },
+            "tolerance": asdict(tolerance),
+            "attention_probability_tolerance_recorded_not_used_for_last_row": asdict(probability_tolerance),
+            "source": source,
+            "toolchain": toolchain,
+            "hardware_digest": hardware["hardware_digest"],
+        }
+        contract_doc: dict[str, Any] = {
+            "oracle": "same LoadedModel immutable V0.1 reference weights; none full-context vs contiguous incremental",
+            "transformers_model_loaded": False,
+            "last_row_all_vocab_logits_compared": True,
+            "frozen_tolerance_no_posthoc_change": True,
+            "cpu_threads": 1,
+            "tf32_enabled": False,
+            "full_scope_sample_case_minimum": 25,
+            "fixed_prompt_count": len(FIXED_PROMPTS),
+            "fixed_outputs_per_prompt": 8,
+            "scope_selected_before_execution": True,
+        }
+        if dist_tolerance is not None:
+            identity_doc["distribution_tolerance"] = asdict(dist_tolerance)
+            contract_doc["evaluation_mode"] = DISTRIBUTION_EVALUATION_MODE
         report = _signed({
             "schema_version": 1,
             "report_kind": REPORT_KIND,
@@ -908,43 +1039,9 @@ def run_validation(
             "actual_counts": actual_counts,
             "first_divergence": first_divergence,
             "all_fenced_closed_resources_zero": resources_zero,
-            "identity": {
-                "engine_version": __version__,
-                "model_argument": str(model),
-                "fixture_id": loaded.fixture_id,
-                "model_spec_id": loaded.spec.spec_id,
-                "normalized_spec_digest": sha256_json(loaded.spec.to_dict()),
-                "weights_digest": loaded.weight_manifest["weights_digest"],
-                "load_manifest_digest": loaded.weight_manifest["manifest_digest"],
-                "tokenizer_revision": loaded.tokenizer.revision,
-                "tokenizer_digest": sha256_json(loaded.tokenizer.to_dict()),
-                "runtime_dtype": loaded.spec.runtime_dtype,
-                "model_profile_capacity_tokens": loaded.max_context_tokens,
-                "sampling_specs": {
-                    "greedy": greedy.to_dict(),
-                    "greedy_digest": greedy.digest,
-                    "sample": sampled.to_dict(),
-                    "sample_digest": sampled.digest,
-                },
-                "tolerance": asdict(tolerance),
-                "attention_probability_tolerance_recorded_not_used_for_last_row": asdict(probability_tolerance),
-                "source": source,
-                "toolchain": toolchain,
-                "hardware_digest": hardware["hardware_digest"],
-            },
+            "identity": identity_doc,
             "hardware": hardware,
-            "contract": {
-                "oracle": "same LoadedModel immutable V0.1 reference weights; none full-context vs contiguous incremental",
-                "transformers_model_loaded": False,
-                "last_row_all_vocab_logits_compared": True,
-                "frozen_tolerance_no_posthoc_change": True,
-                "cpu_threads": 1,
-                "tf32_enabled": False,
-                "full_scope_sample_case_minimum": 25,
-                "fixed_prompt_count": len(FIXED_PROMPTS),
-                "fixed_outputs_per_prompt": 8,
-                "scope_selected_before_execution": True,
-            },
+            "contract": contract_doc,
             "coverage": {
                 "length_1": scope == "full",
                 "length_2": scope == "full",

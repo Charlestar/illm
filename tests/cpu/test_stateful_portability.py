@@ -134,9 +134,118 @@ def test_shared_numerical_contract_has_not_changed() -> None:
     from illm.model.validation import FIXED_PROMPTS, TensorTolerance, _tolerances
     from illm.numerical_contracts import FIXED_PROMPTS as portable_prompts
     from illm.numerical_contracts import TensorTolerance as portable_tolerance
-    from illm.numerical_contracts import tensor_tolerances
+    from illm.numerical_contracts import distribution_tolerances, tensor_tolerances
 
     assert FIXED_PROMPTS is portable_prompts
     assert TensorTolerance is portable_tolerance
     for dtype in ("fp32", "bf16", "fp16"):
         assert _tolerances(dtype) == tensor_tolerances(dtype)
+    assert distribution_tolerances("bf16").kl_divergence_max == 1e-2
+    assert distribution_tolerances("bf16").cosine_similarity_min == 0.999
+    assert distribution_tolerances("fp16").kl_divergence_max == 1e-3
+    assert distribution_tolerances("fp16").cosine_similarity_min == 0.9999
+
+
+@pytest.mark.parametrize("mutation", [
+    "valid", "kl-exceeded", "cosine-too-low", "topk-too-low", "top1-false", "missing-legacy", "wrong-eval-mode",
+])
+def test_reader_validates_and_rejects_distribution_gate_evidence_without_torch(
+    stateful_evidence: Path,
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    from dataclasses import asdict
+    from illm.numerical_contracts import (
+        DISTRIBUTION_EVALUATION_MODE,
+        distribution_tolerances,
+        tensor_tolerances,
+    )
+
+    root = tmp_path / "real-bf16-evidence"
+    shutil.copytree(stateful_evidence, root)
+    (root / "authority").rmdir() if False else shutil.rmtree(root / "authority")
+    report_path = root / "report/stateful-validation-report.json"
+    diff_path = root / "raw/differential-cases.json"
+    fixed_path = root / "raw/fixed-prompts.json"
+    report = _read(report_path)
+    diff = _read(diff_path)
+    fixed = _read(fixed_path)
+
+    bf16_tol, bf16_prob_tol = tensor_tolerances("bf16")
+    bf16_dist = distribution_tolerances("bf16")
+
+    diff["scope"] = "real-smoke"
+    diff["case_count"] = 0
+    diff["cases"] = []
+    fixed["scope"] = "real-smoke"
+    fixed["tiny_oracle_manifest_digest"] = None
+    for case in fixed["cases"]:
+        for step in case["steps"]:
+            logits = step["logits"]
+            logits["evaluation_mode"] = DISTRIBUTION_EVALUATION_MODE
+            logits["kl_divergence"] = 0.001
+            logits["cosine_similarity"] = 0.9995
+            logits["top_k"] = 10
+            logits["top_k_overlap"] = 0.9
+            logits["top1_exact"] = True
+            logits["legacy_elementwise"] = {
+                "status": "fail",
+                "reason": "outside_frozen_tolerance",
+                "max_absolute_error": logits["max_absolute_error"],
+                "max_relative_error": logits["max_relative_error"],
+                "mismatch_count": 3,
+                "first_mismatch_index": 0,
+            }
+
+    report["scope"] = "real-smoke"
+    report["target"] = "real"
+    report["qualification_role"] = "real-model-cpu-smoke-diagnostic-not-gpu"
+    report["expected_counts"] = {"differential": 0, "fixed_greedy": 20}
+    report["actual_counts"] = {"differential": 0, "fixed_greedy": 20}
+    report["identity"]["fixture_id"] = None
+    report["identity"]["runtime_dtype"] = "bf16"
+    report["identity"]["tolerance"] = asdict(bf16_tol)
+    report["identity"]["attention_probability_tolerance_recorded_not_used_for_last_row"] = asdict(bf16_prob_tol)
+    report["identity"]["distribution_tolerance"] = asdict(bf16_dist)
+    report["contract"]["evaluation_mode"] = DISTRIBUTION_EVALUATION_MODE
+    report["coverage"]["length_1"] = False
+    report["coverage"]["length_2"] = False
+    report["coverage"]["capacity_minus_1_max_new_1"] = False
+    report["coverage"]["eos_input"] = False
+    report["coverage"]["tiny_natural_eos_first"] = False
+    report["coverage"]["max_new_1"] = False
+    report["coverage"]["sampled_case_count"] = 0
+
+    first_logits = fixed["cases"][0]["steps"][0]["logits"]
+    if mutation == "kl-exceeded":
+        first_logits["kl_divergence"] = 0.02
+    elif mutation == "cosine-too-low":
+        first_logits["cosine_similarity"] = 0.998
+    elif mutation == "topk-too-low":
+        first_logits["top_k_overlap"] = 0.7
+    elif mutation == "top1-false":
+        first_logits["top1_exact"] = False
+    elif mutation == "missing-legacy":
+        del first_logits["legacy_elementwise"]
+    elif mutation == "wrong-eval-mode":
+        first_logits["evaluation_mode"] = "legacy_elementwise"
+
+    _write(diff_path, diff)
+    _write(fixed_path, fixed)
+    _write(report_path, report)
+    _resign(root)
+
+    if mutation == "valid":
+        program = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from pathlib import Path; from illm.stateful_validation import verify_stateful_output; "
+            "r=verify_stateful_output(Path(sys.argv[2]), require_formal=False); "
+            "assert r['contract']['evaluation_mode']=='distribution_and_greedy_v1'; "
+            "assert not {'torch','transformers','safetensors','tokenizers'} & set(sys.modules)"
+        )
+        process = subprocess.run([sys.executable, "-I", "-S", "-c", program, str(ROOT / "src"), str(root)],
+                                 capture_output=True, text=True, check=False)
+        assert process.returncode == 0, process.stdout + process.stderr
+    else:
+        with pytest.raises(IllmError):
+            verify_stateful_output(root, require_formal=False)
