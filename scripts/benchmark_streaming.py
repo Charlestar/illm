@@ -57,7 +57,6 @@ EVIDENCE_SCOPES = {
 }
 _PROJECT_DIGEST_DIRECTORIES = (
     ".github",
-    "docs",
     "evidence",
     "src",
     "scripts",
@@ -399,7 +398,7 @@ def _hardware(torch: Any, device: str, cpu_threads: int) -> dict[str, Any]:
         "platform": platform.platform(),
         "machine": platform.machine(),
         "processor": platform.processor() or None,
-        "cuda_runtime": torch.version.cuda,
+        "cuda_runtime": torch.version.cuda if device.startswith("cuda") else None,
         "live_free_memory_queried": False,
     }
     driver: dict[str, Any]

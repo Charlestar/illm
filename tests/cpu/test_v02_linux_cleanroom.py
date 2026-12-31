@@ -154,10 +154,12 @@ def test_failed_gate_preserves_diagnostics_before_cleanup(
     def cleanup(owned: Path, base: Path, original: os.stat_result) -> None:
         assert base == scratch and owned.parent == scratch
         assert os.path.samestat(owned.lstat(), original)
-        assert json.loads((receipt / "result.json").read_bytes())["archive_verified"] is True
+        persisted = json.loads((receipt / "result.json").read_bytes())
+        assert persisted["archive_verified"] is (not transfer_failure)
         assert (receipt / "pyvenv.cfg").read_bytes() == b"original metadata\n"
-        assert (output / "logs/pytest.stderr.txt").read_bytes() == b"failure\n"
-        assert not (output / "COMPLETE").exists()
+        if not transfer_failure:
+            assert (output / "logs/pytest.stderr.txt").read_bytes() == b"failure\n"
+            assert not (output / "COMPLETE").exists()
         cleaned.append(owned)
         shutil.rmtree(owned)
 
@@ -170,8 +172,8 @@ def test_failed_gate_preserves_diagnostics_before_cleanup(
         monkeypatch.setattr(launcher, "_archive", fail_transfer)
         with pytest.raises(OSError, match="transfer fault"):
             launcher._run("r3", "a" * 40, output, scratch)
-        assert len(list(scratch.iterdir())) == 1 and not cleaned and not output.exists()
-        assert not (receipt / "cleanup.json").exists()
+        assert len(cleaned) == 1 and not list(scratch.iterdir()) and not output.exists()
+        assert json.loads((receipt / "cleanup.json").read_bytes()) == {"native_cleaned": True}
     else:
         assert launcher._run("r3", "a" * 40, output, scratch) == 1
         assert len(cleaned) == 1 and not list(scratch.iterdir())
@@ -179,3 +181,36 @@ def test_failed_gate_preserves_diagnostics_before_cleanup(
         assert not (output / launcher.EXCLUDED_SCRATCH).exists()
     result = json.loads((receipt / "result.json").read_bytes())
     assert result["archive_verified"] is not transfer_failure and result["gate_returncode"] == 7
+
+
+def test_cleanup_failure_does_not_mask_primary_transfer_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    (project / ".illm/cache/runtime").mkdir(parents=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    output = project / "out/r3"
+    receipt = project / "out/r3.native-cleanroom"
+    monkeypatch.setattr(launcher, "PROJECT", project)
+    monkeypatch.setattr(launcher, "SCRATCH_MIN_BYTES", 0)
+    monkeypatch.setattr(launcher, "_assert_linux_host", lambda: None)
+    monkeypatch.setattr(launcher, "_probe_native_fifo", lambda owned: None)
+    monkeypatch.setattr(launcher, "_assert_checkout", lambda root, commit: None)
+    monkeypatch.setattr(launcher, "_identity", lambda root: {"source": "test"})
+    monkeypatch.setattr(launcher, "_clone", lambda root, clone, commit, identity: clone.mkdir())
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, *, cwd, env, check: subprocess.CompletedProcess(command, 7),
+    )
+    monkeypatch.setattr(launcher, "_archive", lambda source, destination: (_ for _ in ()).throw(OSError("primary transfer fault")))
+    monkeypatch.setattr(launcher, "_cleanup", lambda owned, base, original: (_ for _ in ()).throw(ValueError("cleanup fault")))
+
+    with pytest.raises(OSError, match="primary transfer fault"):
+        launcher._run("r3", "a" * 40, output, scratch)
+
+    result = json.loads((receipt / "result.json").read_bytes())
+    cleanup_receipt = json.loads((receipt / "cleanup.json").read_bytes())
+    assert result["archive_verified"] is False and "primary transfer fault" in str(result["error"])
+    assert cleanup_receipt == {"native_cleaned": False, "error": "cleanup fault"}

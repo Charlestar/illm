@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from illm.model.spec import ModelError, SupportedModelSpec, digest
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 
 DTYPE_SIZE = {"F32": 4, "F16": 2, "BF16": 2}
 DTYPE_CONTRACT = {"F32": "fp32", "F16": "fp16", "BF16": "bf16"}
+_DISALLOWED_DRIVE_RE = re.compile(r"^(?:\\\\\?\\)?[Dd]:(?:[/\\]|$)")
+_DISALLOWED_WSL_MOUNT_RE = re.compile(r"^/mnt/[Dd](?:/|$)")
 PINNED_REAL_ARTIFACTS: dict[str, dict[str, object]] = {
     "config.json": {"path": "config.json", "bytes": 681, "git_blob_sha1": "141506237b9022c4ab3e01734cfafb9310b57d2d"},
     "model.safetensors": {"path": "model.safetensors", "bytes": 988097824, "sha256": "88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342"},
@@ -251,6 +254,27 @@ def _project_root(project_root: Path | None) -> Path:
     return (project_root if project_root is not None else Path.cwd()).resolve()
 
 
+def _assert_c_only_path(path: Path, *, label: str) -> Path:
+    raw_text = str(path)
+    raw_posix = path.as_posix()
+    if (
+        _DISALLOWED_DRIVE_RE.match(raw_text)
+        or _DISALLOWED_WSL_MOUNT_RE.match(raw_posix)
+        or path.drive.upper() == "D:"
+    ):
+        raise ModelError("INVALID_MODEL_CONFIG", f"{label} must remain on C: / native Linux storage (D: and /mnt/d are forbidden)")
+    resolved = path.resolve()
+    resolved_text = str(resolved)
+    resolved_posix = resolved.as_posix()
+    if (
+        _DISALLOWED_DRIVE_RE.match(resolved_text)
+        or _DISALLOWED_WSL_MOUNT_RE.match(resolved_posix)
+        or resolved.drive.upper() == "D:"
+    ):
+        raise ModelError("INVALID_MODEL_CONFIG", f"{label} resolves to forbidden storage (D: and /mnt/d are forbidden)")
+    return resolved
+
+
 def resolve_model(model: str | Path = "fixture:tiny-decoder", *, project_root: Path | None = None) -> ModelSource:
     project = _project_root(project_root)
     if str(model).startswith("fixture:"):
@@ -286,10 +310,26 @@ def resolve_model(model: str | Path = "fixture:tiny-decoder", *, project_root: P
             or tuple(capability) < (8, 0)):
         raise ModelError("INVALID_MODEL_CONFIG", "real model requires a nonnegative [major, minor] minimum capability >= [8, 0]",
                          field="minimum_compute_capability")
+    cache_root_env = os.environ.get("ILLM_MODEL_CACHE_ROOT")
+    cache_root: Path | None = None
+    if cache_root_env:
+        cache_root = _assert_c_only_path(Path(cache_root_env), label="ILLM_MODEL_CACHE_ROOT")
     directory = profile["assets_directory"]
     if not isinstance(directory, str) or not directory:
         raise ModelError("INVALID_MODEL_CONFIG", "assets_directory must be a nonempty path")
     root = (project / directory).resolve()
+    if not root.is_dir() and cache_root is not None:
+        normalized_dir = directory.replace("\\", "/")
+        dir_posix = PurePosixPath(normalized_dir)
+        if dir_posix.is_absolute() or ".." in dir_posix.parts:
+            raise ModelError("INVALID_MODEL_CONFIG", "assets_directory must be a relative path inside model cache", field="assets_directory")
+        relative_dir = normalized_dir.removeprefix(".illm/models/")
+        if not relative_dir or relative_dir == ".":
+            raise ModelError("INVALID_MODEL_CONFIG", "assets_directory cannot be empty after cache prefix stripping", field="assets_directory")
+        fallback = (cache_root / relative_dir).resolve()
+        if not fallback.is_relative_to(cache_root):
+            raise ModelError("INVALID_MODEL_CONFIG", "assets_directory escapes ILLM_MODEL_CACHE_ROOT", field="assets_directory")
+        root = _assert_c_only_path(fallback, label="ILLM_MODEL_CACHE_ROOT")
     artifacts = profile["artifacts"]
     if not isinstance(artifacts, list) or not artifacts:
         raise ModelError("INVALID_MODEL_CONFIG", "model profile must pin artifact hashes")

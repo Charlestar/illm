@@ -303,6 +303,8 @@ def _run(profile: str, commit: str, output: Path, scratch_base: Path) -> int:
         "excluded_scratch": EXCLUDED_SCRATCH, "qualification_effect": "none",
     })
     result: dict[str, object] = {"gate_returncode": None, "archive_verified": False}
+    code = 1
+    primary_error: BaseException | None = None
     try:
         _probe_native_fifo(owned)
         _clone(project, clone, commit, identity)
@@ -319,17 +321,21 @@ def _run(profile: str, commit: str, output: Path, scratch_base: Path) -> int:
             inventory_sha256=sha256_bytes(canonical_bytes([sorted(inventory.dirs), inventory.files])),
         )
     except BaseException as exc:
+        primary_error = exc
         result["error"] = str(exc)
         raise
     finally:
         _write_receipt(receipt / "result.json", result)
-    # Persist verified archival facts before removing the only live environment.
-    try:
-        _cleanup(owned, scratch_base, owned_stat)
-    except (OSError, ValueError) as exc:
-        _write_receipt(receipt / "cleanup.json", {"native_cleaned": False, "error": str(exc)})
-        raise
-    _write_receipt(receipt / "cleanup.json", {"native_cleaned": True})
+        cleanup_error: BaseException | None = None
+        try:
+            _cleanup(owned, scratch_base, owned_stat)
+        except (OSError, ValueError) as exc:
+            _write_receipt(receipt / "cleanup.json", {"native_cleaned": False, "error": str(exc)})
+            cleanup_error = exc
+        else:
+            _write_receipt(receipt / "cleanup.json", {"native_cleaned": True})
+        if cleanup_error is not None and primary_error is None:
+            raise cleanup_error
     return 0 if code == 0 else 1
 
 

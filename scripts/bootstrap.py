@@ -7,25 +7,29 @@ import platform
 import shutil
 import subprocess
 import sys
+import tomllib
 import uuid
 import venv
 from pathlib import Path
-from typing import Any, NoReturn, Sequence
+from typing import Any, NoReturn, Sequence, cast
 
 from _toolchain_common import (
     PROFILE_PATTERN,
     SCHEMA_VERSION,
     ToolchainFailure,
+    assert_c_only_path,
     atomic_write_json,
     atomic_write_text,
     bootstrap_digest,
     environment_entrypoint,
     environment_python,
+    environment_site_packages,
     expected_package_versions,
     installed_packages_probe_code,
     is_within,
     lock_digest,
     manifest_digest,
+    normalized_path,
     project_digest,
 )
 from _runtime_artifacts import (
@@ -52,6 +56,10 @@ def _parser() -> ToolchainArgumentParser:
     parser.add_argument("--write-manifest-digest", type=Path)
     parser.add_argument("--runtime-profile", help="explicit v01-cpu/v01-cuda alias or runtime profile ID")
     parser.add_argument("--artifact-cache", type=Path)
+    parser.add_argument("--reuse-env", action="store_true",
+                        help="reuse an existing locked base venv via .pth files without unpacking runtime wheels")
+    parser.add_argument("--reuse-venv", type=Path,
+                        help="explicit base venv path to reuse on C: / native Linux storage (requires --reuse-env)")
     parser.add_argument("--offline", action="store_true", help="bootstrap always operates offline; explicit for tutorials")
     parser.add_argument("--require-new-environment", action="store_true",
                         help="atomically refuse an existing managed environment instead of replacing it")
@@ -183,6 +191,125 @@ def _install(
     return python, entrypoint, installed_packages
 
 
+def _resolve_reuse_venv(reuse_venv: Path | None, runtime_lock: dict[str, Any] | None) -> Path:
+    default_wsl_base = Path("/home/istar/illm-v01-release-gpu-s6j2Pk/.illm/envs/v01-release-gpu")
+    candidate = reuse_venv
+    if candidate is None:
+        env_value = os.environ.get("ILLM_REUSE_VENV")
+        if env_value:
+            candidate = Path(env_value)
+        elif (
+            os.name != "nt"
+            and runtime_lock is not None
+            and runtime_lock.get("profile_id") == "py312-linux-x86_64-cu126"
+            and default_wsl_base.is_dir()
+        ):
+            candidate = default_wsl_base
+        else:
+            raise ToolchainFailure("INVALID_ARGUMENT", "--reuse-env requires --reuse-venv")
+    resolved = assert_c_only_path(candidate, label="reuse_venv")
+    if (
+        not resolved.is_dir()
+        or not environment_python(resolved).is_file()
+        or not environment_site_packages(resolved).is_dir()
+    ):
+        raise ToolchainFailure(
+            "TOOLCHAIN_MISMATCH",
+            "reused base venv is missing or incomplete",
+            base_venv=str(resolved),
+        )
+    sentinel_path = resolved / ".illm-toolchain.json"
+    if sentinel_path.is_file():
+        try:
+            sentinel = json.loads(sentinel_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused base venv sentinel is unreadable") from exc
+        if not isinstance(sentinel, dict) or sentinel.get("state") != "ready":
+            raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused base venv sentinel is not ready")
+        if runtime_lock is not None and sentinel.get("runtime_profile_id") is not None:
+            if (
+                sentinel.get("runtime_profile_id") != runtime_lock["profile_id"]
+                or sentinel.get("runtime_lock_digest") != runtime_lock["lock_digest"]
+            ):
+                raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused base venv runtime profile mismatch")
+    return resolved
+
+
+def _install_reused(
+    project_root: Path,
+    environment_root: Path,
+    base_venv: Path,
+    runtime_lock: dict[str, Any] | None = None,
+    *,
+    in_place: bool = False,
+) -> tuple[Path, Path, dict[str, str]]:
+    if not in_place:
+        builder = venv.EnvBuilder(with_pip=False, clear=False, symlinks=False)
+        builder.create(environment_root)
+    python = environment_python(environment_root).resolve()
+    if not python.is_file():
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "venv did not create an interpreter")
+    site_packages = environment_site_packages(environment_root)
+    if not site_packages.is_dir():
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused venv site-packages directory is missing")
+    base_site_packages = environment_site_packages(base_venv).resolve()
+    atomic_write_text(site_packages / "00_illm_src.pth", str((project_root / "src").resolve()) + "\n")
+    if normalized_path(base_venv) != normalized_path(environment_root):
+        atomic_write_text(site_packages / "10_reused_runtime.pth", str(base_site_packages) + "\n")
+    project_meta = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    dist_name = str(project_meta["name"])
+    dist_version = str(project_meta["version"])
+    dist_info = site_packages / f"{dist_name}-{dist_version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        dist_info / "METADATA",
+        f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {dist_version}\n",
+    )
+    atomic_write_text(dist_info / "INSTALLER", "illm-bootstrap\n")
+    atomic_write_text(dist_info / "entry_points.txt", "[console_scripts]\nillm = illm.cli:main\n")
+    atomic_write_text(dist_info / "RECORD", "")
+    if os.name == "nt":
+        launcher = environment_root / "Scripts" / "illm.cmd"
+        atomic_write_text(launcher, f'@echo off\n"{python}" -m illm.cli %*\n')
+    else:
+        launcher = environment_root / "bin" / "illm"
+        atomic_write_text(
+            launcher,
+            f"#!{python}\n"
+            "import sys\n"
+            "from illm.cli import main\n"
+            "if __name__ == '__main__':\n"
+            "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+            "    sys.exit(main())\n",
+        )
+        launcher.chmod(0o755)
+    entrypoint = environment_entrypoint(environment_root, "illm").resolve()
+    if not entrypoint.is_file():
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "locked illm entrypoint is missing")
+    package_probe = subprocess.run(
+        [
+            str(python),
+            "-I",
+            "-c",
+            installed_packages_probe_code(),
+        ],
+        cwd=project_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    installed_packages = cast(dict[str, str], json.loads(package_probe.stdout))
+    expected_packages = expected_package_versions(project_root, runtime_lock)
+    if installed_packages != expected_packages:
+        raise ToolchainFailure(
+            "TOOLCHAIN_MISMATCH",
+            "installed package set does not exactly match locked packages",
+            expected=expected_packages,
+            actual=installed_packages,
+        )
+    return python, entrypoint, installed_packages
+
+
 def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
     args = _parser().parse_args(argv)
     if not args.locked:
@@ -197,13 +324,14 @@ def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
         )
     project_root = Path(__file__).resolve().parents[1]
     runtime_lock = load_runtime_lock(project_root, args.runtime_profile) if args.runtime_profile else None
+    if args.reuse_env and args.require_new_environment:
+        raise ToolchainFailure("INVALID_ARGUMENT", "--reuse-env and --require-new-environment are mutually exclusive")
+    if args.reuse_venv is not None and not args.reuse_env:
+        raise ToolchainFailure("INVALID_ARGUMENT", "--reuse-venv requires --reuse-env")
     if args.artifact_cache is not None and runtime_lock is None:
         raise ToolchainFailure("INVALID_ARGUMENT", "--artifact-cache requires --runtime-profile")
-    artifact_cache = (args.artifact_cache or project_root / ".illm" / "cache" / "runtime").resolve()
-    if runtime_lock is not None:
-        verify_runtime_host(runtime_lock)
-        expected_package_versions(project_root, runtime_lock)
-        verify_runtime_cache(runtime_lock, artifact_cache)
+    if args.artifact_cache is not None:
+        assert_c_only_path(args.artifact_cache, label="artifact_cache")
     manifest_path = args.write_manifest.resolve()
     if not is_within(manifest_path, project_root):
         raise ToolchainFailure("INVALID_ARGUMENT", "manifest must be written inside the project root")
@@ -215,6 +343,54 @@ def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
         raise ToolchainFailure("INVALID_ARGUMENT", "fresh environment root must remain inside the project")
     environments_root.mkdir(parents=True, exist_ok=True)
     environment_root = (environments_root / args.profile).resolve()
+
+    reusable_in_place = False
+    base_venv: Path | None = None
+    if args.reuse_env:
+        if (
+            args.reuse_venv is None
+            and not (environments_root / args.profile).is_symlink()
+            and environment_root.parent == environments_root
+            and environment_root.is_dir()
+            and environment_python(environment_root).is_file()
+            and environment_site_packages(environment_root).is_dir()
+        ):
+            in_place_sentinel_path = environment_root / ".illm-toolchain.json"
+            in_place_base: Path | None = environment_root
+            if in_place_sentinel_path.is_file():
+                try:
+                    loaded_sentinel = json.loads(in_place_sentinel_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    loaded_sentinel = None
+                if (
+                    isinstance(loaded_sentinel, dict)
+                    and loaded_sentinel.get("reuse_base_venv") is True
+                    and isinstance(loaded_sentinel.get("base_venv"), str)
+                ):
+                    in_place_base = Path(loaded_sentinel["base_venv"])
+            base_venv = _resolve_reuse_venv(in_place_base, runtime_lock)
+            reusable_in_place = True
+        else:
+            base_venv = _resolve_reuse_venv(args.reuse_venv, runtime_lock)
+
+    if args.artifact_cache is not None:
+        artifact_cache = assert_c_only_path(args.artifact_cache, label="artifact_cache")
+    elif base_venv is not None:
+        artifact_cache = base_venv
+    else:
+        artifact_cache = assert_c_only_path(project_root / ".illm" / "cache" / "runtime", label="artifact_cache")
+
+    if runtime_lock is not None:
+        verify_runtime_host(runtime_lock)
+        expected_package_versions(project_root, runtime_lock)
+        if not args.reuse_env:
+            verify_runtime_cache(runtime_lock, artifact_cache)
+    if base_venv is not None and not reusable_in_place and (
+        normalized_path(base_venv) == normalized_path(environment_root)
+        or is_within(base_venv, environment_root)
+        or is_within(environment_root, base_venv)
+    ):
+        raise ToolchainFailure("INVALID_ARGUMENT", "reused base venv cannot overlap target environment")
     if args.require_new_environment:
         if (environments_root / args.profile).is_symlink() or environment_root.parent != environments_root:
             raise ToolchainFailure("INVALID_ARGUMENT", "fresh environment cannot follow an escaped link")
@@ -222,7 +398,7 @@ def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
             environment_root.mkdir(exist_ok=False)
         except FileExistsError as exc:
             raise ToolchainFailure("INVALID_ARGUMENT", "fresh environment already exists and will not be replaced") from exc
-    else:
+    elif not reusable_in_place:
         _safe_remove_environment(environment_root, environments_root)
         environment_root.mkdir(parents=True)
     atomic_write_json(environment_root / "INCOMPLETE", {"reason": "bootstrap_in_progress"})
@@ -232,9 +408,18 @@ def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
     expected_project_digest = project_digest(project_root)
     environment_id = str(uuid.uuid4())
     try:
-        python, entrypoint, installed_packages = _install(project_root, environment_root, runtime_lock, artifact_cache)
+        if base_venv is not None:
+            python, entrypoint, installed_packages = _install_reused(
+                project_root,
+                environment_root,
+                base_venv,
+                runtime_lock,
+                in_place=reusable_in_place,
+            )
+        else:
+            python, entrypoint, installed_packages = _install(project_root, environment_root, runtime_lock, artifact_cache)
         probe = runtime_probe(python, runtime_lock) if runtime_lock else None
-        sentinel = {
+        sentinel: dict[str, Any] = {
             "schema_version": 1 if runtime_lock else SCHEMA_VERSION,
             "state": "ready",
             "environment_id": environment_id,
@@ -243,6 +428,8 @@ def bootstrap(argv: Sequence[str] | None = None) -> dict[str, object]:
         }
         if runtime_lock:
             sentinel.update({"runtime_profile_id": runtime_lock["profile_id"], "runtime_lock_digest": runtime_lock["lock_digest"]})
+        if base_venv is not None:
+            sentinel.update({"reuse_base_venv": True, "base_venv": str(base_venv)})
         atomic_write_json(environment_root / ".illm-toolchain.json", sentinel)
         (environment_root / "INCOMPLETE").unlink(missing_ok=True)
         manifest: dict[str, object] = {

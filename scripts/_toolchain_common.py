@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any, Iterable
@@ -12,6 +13,8 @@ from typing import Any, Iterable
 SCHEMA_VERSION = 0
 PROFILE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 LOCK_REQUIREMENT_PATTERN = re.compile(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)")
+_DISALLOWED_DRIVE_RE = re.compile(r"^(?:\\\\\?\\)?[Dd]:(?:[/\\]|$)")
+_DISALLOWED_WSL_MOUNT_RE = re.compile(r"^/mnt/[Dd](?:/|$)")
 TOOLCHAIN_FIELDS = {
     "schema_version",
     "finalized",
@@ -120,8 +123,10 @@ def installed_packages_probe_code() -> str:
     return (
         "import importlib.metadata as m,json,re;"
         "n=lambda s:re.sub(r'[-_.]+','-',s).lower();"
-        "print(json.dumps({n(d.metadata['Name']):d.version for d in m.distributions() "
-        "if d.metadata.get('Name')},sort_keys=True))"
+        "pkgs={};"
+        "[pkgs.setdefault(n(d.metadata['Name']),d.version) "
+        "for d in m.distributions() if d.metadata.get('Name')];"
+        "print(json.dumps(pkgs,sort_keys=True))"
     )
 
 
@@ -132,7 +137,7 @@ def bootstrap_digest(project_root: Path) -> str:
     )
 
 
-def project_digest(project_root: Path) -> str:
+def project_digest(project_root: Path, *, include_docs: bool = False) -> str:
     paths: list[Path] = [
         project_root / ".gitattributes",
         project_root / ".gitignore",
@@ -143,9 +148,9 @@ def project_digest(project_root: Path) -> str:
         project_root / "requirements-bootstrap.lock",
         project_root / "requirements-dev.lock",
     ]
-    for relative in (
+    directories = (
         ".github",
-        "docs",
+        *(("docs",) if include_docs else ()),
         "evidence",
         "src",
         "scripts",
@@ -155,7 +160,8 @@ def project_digest(project_root: Path) -> str:
         "runtime",
         "configs",
         "fixtures",
-    ):
+    )
+    for relative in directories:
         root = project_root / relative
         if root.exists():
             paths.extend(
@@ -205,10 +211,45 @@ def is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def assert_c_only_path(path: Path, *, label: str = "path") -> Path:
+    raw_text = str(path)
+    raw_posix = path.as_posix()
+    if (
+        _DISALLOWED_DRIVE_RE.match(raw_text)
+        or _DISALLOWED_WSL_MOUNT_RE.match(raw_posix)
+        or path.drive.upper() == "D:"
+    ):
+        raise ToolchainFailure(
+            "INVALID_ARGUMENT",
+            f"{label} must remain on C: / native Linux storage (D: and /mnt/d are forbidden)",
+            path=raw_text,
+        )
+    resolved = path.resolve()
+    resolved_text = str(resolved)
+    resolved_posix = resolved.as_posix()
+    if (
+        _DISALLOWED_DRIVE_RE.match(resolved_text)
+        or _DISALLOWED_WSL_MOUNT_RE.match(resolved_posix)
+        or resolved.drive.upper() == "D:"
+    ):
+        raise ToolchainFailure(
+            "INVALID_ARGUMENT",
+            f"{label} resolves to forbidden storage (D: and /mnt/d are forbidden)",
+            path=resolved_text,
+        )
+    return resolved
+
+
 def environment_python(environment_root: Path) -> Path:
     if os.name == "nt":
         return environment_root / "Scripts" / "python.exe"
     return environment_root / "bin" / "python"
+
+
+def environment_site_packages(environment_root: Path) -> Path:
+    if os.name == "nt":
+        return environment_root / "Lib" / "site-packages"
+    return environment_root / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
 
 
 def environment_entrypoint(environment_root: Path, name: str) -> Path:

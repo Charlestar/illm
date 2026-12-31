@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -189,3 +190,78 @@ def test_unfinalized_manifest_fails_before_child(tmp_path: Path) -> None:
 def test_child_exit_code_is_forwarded() -> None:
     process = _run(_manifest_path(), ["python", "-c", "raise SystemExit(17)"])
     assert process.returncode == 17
+
+
+def test_verify_manifest_reused_env_skips_cache_and_enforces_c_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+    import _toolchain_common as common
+    import in_env
+
+    manifest = json.loads(_manifest_path().read_text(encoding="utf-8"))
+    if manifest["schema_version"] != 1:
+        pytest.skip("reused schema1 manifest verification requires a runtime-profile manifest")
+
+    environment_root = Path(manifest["environment_root"])
+    sentinel_path = environment_root / ".illm-toolchain.json"
+    sentinel = json.loads(sentinel_path.read_text(encoding="utf-8"))
+    if not sentinel.get("reuse_base_venv"):
+        pytest.skip("active manifest is not a --reuse-env environment")
+
+    # Verify that verify_runtime_cache is NOT called for reuse_base_venv environments.
+    monkeypatch.setattr(
+        in_env,
+        "verify_runtime_cache",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("verify_runtime_cache must be skipped")),
+    )
+    project_root, verified_env = in_env._verify_manifest(manifest, None)
+    assert project_root == PROJECT_ROOT.resolve()
+    assert verified_env == environment_root.resolve()
+
+    # Verify that base_venv != manifest["artifact_cache"] is rejected.
+    mismatched_cache_manifest = dict(manifest)
+    mismatched_cache_manifest["artifact_cache"] = str(tmp_path / "wrong-cache")
+    with pytest.raises(common.ToolchainFailure, match="does not match manifest artifact_cache") as cache_exc:
+        in_env._verify_manifest(mismatched_cache_manifest, None)
+    assert cache_exc.value.code == "TOOLCHAIN_MISMATCH"
+
+    # Verify that D: / /mnt/d base_venv in a synthetic sentinel fails closed.
+    fake_project = tmp_path / "project"
+    shutil.copytree(PROJECT_ROOT / "runtime", fake_project / "runtime")
+    fake_env = fake_project / ".illm" / "envs" / "fake-reuse"
+    fake_env.mkdir(parents=True)
+    fake_python = common.environment_python(fake_env)
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text("", encoding="utf-8")
+    fake_entry = fake_python.parent / ("illm.cmd" if os.name == "nt" else "illm")
+    fake_entry.write_text("", encoding="utf-8")
+    common.atomic_write_json(
+        fake_env / ".illm-toolchain.json",
+        {
+            "schema_version": 1,
+            "state": "ready",
+            "environment_id": manifest["environment_id"],
+            "lock_digest": manifest["lock_digest"],
+            "python_executable": str(fake_python),
+            "runtime_profile_id": manifest["runtime_profile_id"],
+            "runtime_lock_digest": manifest["runtime_lock_digest"],
+            "reuse_base_venv": True,
+            "base_venv": "/mnt/d/forbidden-venv",
+        },
+    )
+    monkeypatch.setattr(in_env, "__file__", str(fake_project / "scripts" / "in_env.py"))
+    monkeypatch.setattr(in_env, "expected_package_versions", lambda *_args: manifest["installed_packages"])
+    monkeypatch.setattr(in_env, "bootstrap_digest", lambda *_args: manifest["bootstrap_digest"])
+    monkeypatch.setattr(in_env, "lock_digest", lambda *_args: manifest["lock_digest"])
+    monkeypatch.setattr(in_env, "project_digest", lambda *_args: manifest["project_root_digest"])
+    monkeypatch.setattr(in_env, "_verify_handshake", lambda *_args: None)
+    fake_manifest = dict(manifest)
+    fake_manifest.update({
+        "project_root": str(fake_project),
+        "environment_root": str(fake_env),
+        "python_executable": str(fake_python),
+        "entrypoints": {"illm": str(fake_entry)},
+    })
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        in_env._verify_manifest(fake_manifest, None)

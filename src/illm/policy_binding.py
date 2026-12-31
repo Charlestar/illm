@@ -17,7 +17,7 @@ from illm.model.spec import ModelError
 
 _FILES = (".gitattributes", ".gitignore", "AI_INFERENCE_ENGINE_PROJECT_PLAN.md", "LICENSE", "README.md",
           "pyproject.toml", "requirements-bootstrap.lock", "requirements-dev.lock")
-_DIRECTORIES = (".github", "docs", "evidence", "src", "scripts", "tests", "schemas", "registries",
+_DIRECTORIES = (".github", "evidence", "src", "scripts", "tests", "schemas", "registries",
                 "runtime", "configs", "fixtures")
 
 

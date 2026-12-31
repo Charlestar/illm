@@ -10,10 +10,13 @@ independent signature against an author who fabricates every input.
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import json
 import os
+import platform
 import re
 import shutil
+import sys
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -29,7 +32,6 @@ from illm.reference_qualification import (
     BOOTSTRAP_FILES,
     PROJECT_FILES,
     RUNTIME_LOCKS,
-    _assert_live_environment as _assert_reference_live_environment,
     _entries_digest,
     _fs,
     _hash_map,
@@ -37,7 +39,6 @@ from illm.reference_qualification import (
     _object,
     _relative,
     _signed,
-    _source_provenance,
     _verify_pytest_transcript,
     _verify_toolchain,
     _write,
@@ -57,6 +58,18 @@ FORMAL_PROFILE_RUNTIMES = dict(STATEFUL_PROFILE_RUNTIME_IDS)
 FORMAL_PROFILES = frozenset(FORMAL_PROFILE_RUNTIMES)
 CPU_PROFILES = frozenset({"state-machine-cpu-v1", "clean-room-release-v1"})
 SYNTHETIC_PROFILE_ID = "synthetic-test-fixture-v02"
+STATEFUL_PROJECT_DIRECTORIES = (
+    ".github",
+    "evidence",
+    "src",
+    "scripts",
+    "tests",
+    "schemas",
+    "registries",
+    "runtime",
+    "configs",
+    "fixtures",
+)
 SOURCE_FIELDS = frozenset({"project_root_digest", "bootstrap_digest", "base_lock_digest"})
 GROUPS = tuple(BENCHMARK_GROUPS)
 REPORT_KIND = "illm-v02-profile-gate-v1"
@@ -146,6 +159,69 @@ def _check_gate_tree(root: Path) -> None:
             if not any(path.iterdir()):
                 _fail("V0.2 qualification forbids unreferenced empty directories")
             _check_tree(path)
+
+
+def _source_provenance(project_root: Path) -> dict[str, Any]:
+    project_root = project_root.resolve()
+    paths = [project_root / name for name in PROJECT_FILES]
+    for name in STATEFUL_PROJECT_DIRECTORIES:
+        directory = project_root / name
+        if directory.exists():
+            paths.extend(
+                path
+                for path in directory.rglob("*")
+                if path.is_file()
+                and "__pycache__" not in path.parts
+                and not any(part.endswith(".egg-info") for part in path.parts)
+            )
+    project_files = {
+        path.relative_to(project_root).as_posix(): sha256_file(path)
+        for path in sorted(set(paths))
+        if path.is_file()
+    }
+    base_paths = [project_root / name for name in BASE_LOCKS] + sorted(
+        (project_root / "vendor" / "wheels").glob("*.whl")
+    )
+    if len(base_paths) <= len(BASE_LOCKS) or any(not path.is_file() for path in base_paths):
+        _fail("base offline lock authority is missing", ErrorCode.TOOLCHAIN_MISMATCH)
+    base_files = {path.relative_to(project_root).as_posix(): sha256_file(path) for path in base_paths}
+    project = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    identity = {
+        "project_root_digest": _entries_digest(project_files),
+        "bootstrap_digest": _entries_digest({name: project_files[name] for name in BOOTSTRAP_FILES}),
+        "base_lock_digest": _entries_digest(base_files),
+    }
+    return {
+        "schema_version": 1,
+        "project_files": project_files,
+        "base_lock_files": base_files,
+        "project_name": project["name"],
+        "project_version": project["version"],
+        "source_identity": identity,
+    }
+
+
+def _assert_live_environment(toolchain: Mapping[str, Any], project_root: Path) -> dict[str, Any]:
+    if (
+        Path(str(toolchain.get("python_executable", ""))).resolve() != Path(sys.executable).resolve()
+        or toolchain.get("os") != platform.system()
+        or toolchain.get("arch") != platform.machine()
+        or toolchain.get("python_version") != platform.python_version()
+        or os.environ.get("ILLM_ENVIRONMENT_ID") != toolchain.get("environment_id")
+        or os.environ.get("ILLM_LOCK_DIGEST") != toolchain.get("lock_digest")
+    ):
+        _fail("qualification is not executing inside its finalized manifest environment", ErrorCode.TOOLCHAIN_MISMATCH)
+    installed: dict[str, str] = {}
+    for distribution in importlib.metadata.distributions():
+        name = distribution.metadata["Name"]
+        if name:
+            installed.setdefault(re.sub(r"[-_.]+", "-", name).lower(), distribution.version)
+    if installed != toolchain.get("installed_packages"):
+        _fail("live installed packages differ from finalized environment", ErrorCode.TOOLCHAIN_MISMATCH)
+    provenance = _source_provenance(project_root)
+    if any(provenance["source_identity"][name] != toolchain.get(name) for name in ("project_root_digest", "bootstrap_digest")):
+        _fail("toolchain source changed before qualification sealing", ErrorCode.TOOLCHAIN_MISMATCH)
+    return provenance
 
 
 def stateful_source_identity(project_root: Path) -> dict[str, str]:
@@ -976,7 +1052,7 @@ def create_stateful_profile_evidence(
     output = output.resolve()
     toolchain = gate_toolchain
     project_root = Path(str(toolchain.get("project_root", ""))).resolve()
-    provenance = _assert_reference_live_environment(toolchain, project_root)
+    provenance = _assert_live_environment(toolchain, project_root)
     version = provenance.get("project_version")
     if not isinstance(version, str) or _V02_VERSION.fullmatch(version) is None:
         _fail("live qualification source is not V0.2", ErrorCode.TOOLCHAIN_MISMATCH)

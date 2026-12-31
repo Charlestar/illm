@@ -285,7 +285,6 @@ def _project_digest(project_root: Path) -> str:
     ]
     for relative in (
         ".github",
-        "docs",
         "evidence",
         "src",
         "scripts",

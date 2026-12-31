@@ -18,6 +18,7 @@ import zipfile
 
 from _toolchain_common import (
     ToolchainFailure,
+    assert_c_only_path,
     canonical_bytes,
     is_within,
     normalize_distribution_name,
@@ -171,12 +172,14 @@ def verify_artifact(path: Path, artifact: dict[str, Any], *, metadata: bool = Tr
 
 
 def verify_runtime_cache(lock: dict[str, Any], cache_root: Path) -> None:
+    assert_c_only_path(cache_root, label="artifact_cache")
     for artifact in lock["artifacts"]:
         verify_artifact(artifact_path(cache_root, artifact), artifact)
 
 
 def isolated_environment() -> dict[str, str]:
     environment = os.environ.copy()
+    model_cache_root = environment.get("ILLM_MODEL_CACHE_ROOT")
     for key in list(environment):
         if key.upper().startswith("PIP_") or key.upper() in {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE"}:
             environment.pop(key, None)
@@ -184,6 +187,9 @@ def isolated_environment() -> dict[str, str]:
         "PIP_CONFIG_FILE": os.devnull, "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PYTHONNOUSERSITE": "1",
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
     })
+    if model_cache_root:
+        assert_c_only_path(Path(model_cache_root), label="ILLM_MODEL_CACHE_ROOT")
+        environment["ILLM_MODEL_CACHE_ROOT"] = model_cache_root
     return environment
 
 

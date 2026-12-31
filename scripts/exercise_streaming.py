@@ -147,7 +147,7 @@ def _source_identity() -> dict[str, Any]:
         PROJECT_ROOT / "requirements-dev.lock",
     ]
     for relative in (
-        ".github", "docs", "evidence", "src", "scripts", "tests", "schemas",
+        ".github", "evidence", "src", "scripts", "tests", "schemas",
         "registries", "runtime", "configs", "fixtures",
     ):
         directory = PROJECT_ROOT / relative

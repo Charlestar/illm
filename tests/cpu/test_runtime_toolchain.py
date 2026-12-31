@@ -376,3 +376,311 @@ def test_offline_child_environment_ignores_user_package_and_hub_network_configur
     assert environment["HF_HUB_OFFLINE"] == "1"
     assert environment["TRANSFORMERS_OFFLINE"] == "1"
     assert environment["HF_HUB_DISABLE_TELEMETRY"] == "1"
+
+
+def test_project_digest_excludes_docs_by_default_and_matches_stateful_sources(tmp_path: Path) -> None:
+    (tmp_path / "src" / "illm").mkdir(parents=True)
+    (tmp_path / "src" / "illm" / "__init__.py").write_text("__version__ = '0.2.0.dev0'\n", encoding="utf-8")
+    (tmp_path / "docs" / "implementation").mkdir(parents=True)
+    (tmp_path / "docs" / "implementation" / "note.md").write_text("v1\n", encoding="utf-8")
+    before = common.project_digest(tmp_path)
+    before_with_docs = common.project_digest(tmp_path, include_docs=True)
+    (tmp_path / "docs" / "implementation" / "note.md").write_text("v2-edited\n", encoding="utf-8")
+    (tmp_path / "docs" / "extra.md").write_text("extra\n", encoding="utf-8")
+    assert common.project_digest(tmp_path) == before
+    assert common.project_digest(tmp_path, include_docs=True) != before_with_docs
+
+    from illm import policy_binding, stateful_benchmark, stateful_qualification
+
+    expected = common.project_digest(ROOT)
+    assert policy_binding._project_digest(ROOT) == expected
+    assert stateful_benchmark._project_digest(ROOT) == expected
+    assert stateful_qualification.stateful_source_identity(ROOT)["project_root_digest"] == expected
+
+
+def test_installed_packages_probe_uses_first_seen_precedence(tmp_path: Path) -> None:
+    import subprocess
+
+    first_sp = tmp_path / "first"
+    second_sp = tmp_path / "second"
+    (first_sp / "illm-0.2.0.dev0.dist-info").mkdir(parents=True)
+    (first_sp / "illm-0.2.0.dev0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: illm\nVersion: 0.2.0.dev0\n",
+        encoding="utf-8",
+    )
+    (second_sp / "illm-0.1.0.dist-info").mkdir(parents=True)
+    (second_sp / "illm-0.1.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: illm\nVersion: 0.1.0\n",
+        encoding="utf-8",
+    )
+    (second_sp / "other-1.2.3.dist-info").mkdir(parents=True)
+    (second_sp / "other-1.2.3.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: other\nVersion: 1.2.3\n",
+        encoding="utf-8",
+    )
+    probe = (
+        "import sys;"
+        f"sys.path[:0]=[{str(first_sp)!r},{str(second_sp)!r}];"
+        + common.installed_packages_probe_code()
+    )
+    result = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=True)
+    packages = json.loads(result.stdout)
+    assert packages["illm"] == "0.2.0.dev0"
+    assert packages["other"] == "1.2.3"
+
+
+def test_c_only_rule_rejects_d_drive_and_mnt_d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad in ("D:/cache", "d:\\cache", "\\\\?\\D:\\cache", "/mnt/d", "/mnt/d/illm"):
+        with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+            common.assert_c_only_path(Path(bad), label="test_path")
+    with pytest.raises(common.ToolchainFailure, match="requires --reuse-env"):
+        bootstrap.bootstrap([
+            "--profile", "reuse-flag-order",
+            "--locked",
+            "--reuse-venv", str(tmp_path),
+            "--write-manifest", str(ROOT / "out" / "reuse-order.json"),
+        ])
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        bootstrap.bootstrap([
+            "--profile", "reuse-d-test",
+            "--locked",
+            "--reuse-env",
+            "--reuse-venv", "/mnt/d/base-venv",
+            "--write-manifest", str(ROOT / "out" / "reuse-d.json"),
+        ])
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        bootstrap.bootstrap([
+            "--profile", "cache-d-test",
+            "--runtime-profile", "v01-cpu",
+            "--locked",
+            "--artifact-cache", "D:/illm-cache",
+            "--write-manifest", str(ROOT / "out" / "cache-d.json"),
+        ])
+    monkeypatch.setenv("ILLM_MODEL_CACHE_ROOT", "/mnt/d/models")
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        runtime.isolated_environment()
+    valid_cache = tmp_path / "models"
+    monkeypatch.setenv("ILLM_MODEL_CACHE_ROOT", str(valid_cache))
+    assert runtime.isolated_environment()["ILLM_MODEL_CACHE_ROOT"] == str(valid_cache)
+
+
+def test_reuse_env_installs_thin_venv_without_mutating_base(tmp_path: Path) -> None:
+    import venv
+
+    project = tmp_path / "project"
+    (project / "src" / "illm").mkdir(parents=True)
+    (project / "src" / "illm" / "__init__.py").write_text("__version__ = '0.2.0.dev0'\n", encoding="utf-8")
+    (project / "src" / "illm" / "cli.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
+    (project / "vendor" / "wheels").mkdir(parents=True)
+    (project / "vendor" / "wheels" / "fixture.whl").write_bytes(b"fixture")
+    (project / "requirements-bootstrap.lock").write_text("", encoding="utf-8")
+    (project / "requirements-dev.lock").write_text("base-pkg==1.0.0\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text('[project]\nname="illm"\nversion="0.2.0.dev0"\n', encoding="utf-8")
+
+    base_venv = tmp_path / "base-venv"
+    venv.EnvBuilder(with_pip=False, clear=False, symlinks=False).create(base_venv)
+    base_sp = common.environment_site_packages(base_venv)
+    (base_sp / "illm-0.1.0.dist-info").mkdir(parents=True)
+    (base_sp / "illm-0.1.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: illm\nVersion: 0.1.0\n",
+        encoding="utf-8",
+    )
+    (base_sp / "base_pkg-1.0.0.dist-info").mkdir(parents=True)
+    (base_sp / "base_pkg-1.0.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: base-pkg\nVersion: 1.0.0\n",
+        encoding="utf-8",
+    )
+    base_before = sorted(p.relative_to(base_venv).as_posix() for p in base_venv.rglob("*"))
+
+    target_env = tmp_path / "target-venv"
+    python, entrypoint, installed = bootstrap._install_reused(project, target_env, base_venv, None)
+    target_sp = common.environment_site_packages(target_env)
+    assert python.is_file() and entrypoint.is_file()
+    assert (target_sp / "00_illm_src.pth").read_text(encoding="utf-8").strip() == str((project / "src").resolve())
+    assert (target_sp / "10_reused_runtime.pth").read_text(encoding="utf-8").strip() == str(base_sp.resolve())
+    assert (target_sp / "illm-0.2.0.dev0.dist-info" / "METADATA").is_file()
+    assert installed == {"base-pkg": "1.0.0", "illm": "0.2.0.dev0"}
+    assert sorted(p.relative_to(base_venv).as_posix() for p in base_venv.rglob("*")) == base_before
+
+
+def test_resolve_model_illm_model_cache_root_fallback_and_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from illm.model.loader import PINNED_REAL_ARTIFACTS, resolve_model
+    from illm.model.spec import ModelError
+
+    profile_data = {
+        "schema_version": 1,
+        "model_id": "Qwen/Qwen2.5-0.5B",
+        "model_revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+        "tokenizer_revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+        "assets_directory": ".illm/models/qwen2.5-0.5b/060db6499f32faf8b98477b0a26969ef7d8b9987",
+        "runtime_dtype": "bf16",
+        "max_context_tokens": 512,
+        "minimum_gpu_memory_bytes": 6442450944,
+        "minimum_compute_capability": [8, 0],
+        "tokenizer_kind": "hf-tokenizers-json",
+        "artifacts": list(PINNED_REAL_ARTIFACTS.values()),
+    }
+    profile_path = tmp_path / "model.yaml"
+    profile_path.write_text(json.dumps(profile_data), encoding="utf-8")
+    project = tmp_path / "project"
+    project.mkdir()
+
+    monkeypatch.setenv("ILLM_MODEL_CACHE_ROOT", "/mnt/d/models")
+    with pytest.raises(ModelError, match="D: and /mnt/d"):
+        resolve_model(profile_path, project_root=project)
+
+    cache_root = tmp_path / "model-cache"
+    assets_dir = cache_root / "qwen2.5-0.5b" / "060db6499f32faf8b98477b0a26969ef7d8b9987"
+    assets_dir.mkdir(parents=True)
+    monkeypatch.setenv("ILLM_MODEL_CACHE_ROOT", str(cache_root))
+    with pytest.raises(ModelError) as missing:
+        resolve_model(profile_path, project_root=project)
+    assert missing.value.code == "MODEL_ARTIFACT_MISSING"
+
+    # Populate config.json with exact pinned size (681 bytes) but wrong git_blob_sha1 to prove verification runs on fallback.
+    (assets_dir / "config.json").write_bytes(b"{}" + b" " * 679)
+    with pytest.raises(ModelError, match="checksum mismatch"):
+        resolve_model(profile_path, project_root=project)
+
+
+def test_reuse_env_rejects_require_new_environment() -> None:
+    with pytest.raises(common.ToolchainFailure, match="mutually exclusive") as exc_info:
+        bootstrap.bootstrap([
+            "--profile", "reuse-mutual-excl",
+            "--locked",
+            "--reuse-env",
+            "--require-new-environment",
+            "--write-manifest", str(ROOT / "out" / "reuse-mutual-excl.json"),
+        ])
+    assert exc_info.value.code == "INVALID_ARGUMENT"
+
+
+def test_reuse_env_binds_artifact_cache_and_preserves_in_place_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import venv
+
+    project = tmp_path / "project"
+    (project / "src" / "illm").mkdir(parents=True)
+    (project / "src" / "illm" / "__init__.py").write_text("__version__ = '0.2.0.dev0'\n", encoding="utf-8")
+    (project / "src" / "illm" / "cli.py").write_text("def main() -> int:\n    return 0\n", encoding="utf-8")
+    (project / "scripts").mkdir(parents=True)
+    for name in ("bootstrap.py", "_toolchain_common.py", "_runtime_artifacts.py"):
+        shutil.copy2(ROOT / "scripts" / name, project / "scripts" / name)
+    shutil.copytree(ROOT / "runtime", project / "runtime")
+    (project / "vendor" / "wheels").mkdir(parents=True)
+    (project / "vendor" / "wheels" / "fixture.whl").write_bytes(b"fixture")
+    (project / "requirements-bootstrap.lock").write_text("", encoding="utf-8")
+    (project / "requirements-dev.lock").write_text("base-pkg==1.0.0\n", encoding="utf-8")
+    (project / "pyproject.toml").write_text('[project]\nname="illm"\nversion="0.2.0.dev0"\n', encoding="utf-8")
+
+    base_venv = tmp_path / "base-venv"
+    venv.EnvBuilder(with_pip=False, clear=False, symlinks=False).create(base_venv)
+    base_sp = common.environment_site_packages(base_venv)
+    (base_sp / "base_pkg-1.0.0.dist-info").mkdir(parents=True)
+    (base_sp / "base_pkg-1.0.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: base-pkg\nVersion: 1.0.0\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(bootstrap, "__file__", str(project / "scripts" / "bootstrap.py"))
+    monkeypatch.setattr(bootstrap, "verify_runtime_host", lambda _lock: None)
+    monkeypatch.setattr(bootstrap, "expected_package_versions", lambda _root, _lock=None: {"base-pkg": "1.0.0", "illm": "0.2.0.dev0"})
+    monkeypatch.setattr(bootstrap, "runtime_probe", lambda _py, _lock: {"smoke_sum": 3.0})
+
+    manifest = bootstrap.bootstrap([
+        "--profile", "reused-dev",
+        "--runtime-profile", "v01-cpu",
+        "--reuse-env",
+        "--reuse-venv", str(base_venv),
+        "--locked",
+        "--offline",
+        "--write-manifest", str(project / "out" / "m1.json"),
+    ])
+    assert manifest["artifact_cache"] == str(base_venv.resolve())
+
+    env_root = project / ".illm" / "envs" / "reused-dev"
+    marker = env_root / "keep-in-place-marker"
+    marker.write_text("keep", encoding="utf-8")
+    removed: list[Path] = []
+    monkeypatch.setattr(bootstrap, "_safe_remove_environment", lambda path, _parent: removed.append(path))
+
+    manifest2 = bootstrap.bootstrap([
+        "--profile", "reused-dev",
+        "--runtime-profile", "v01-cpu",
+        "--reuse-env",
+        "--locked",
+        "--offline",
+        "--write-manifest", str(project / "out" / "m2.json"),
+    ])
+    assert removed == []
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert manifest2["artifact_cache"] == str(base_venv.resolve())
+
+
+def test_run_v02_gate_reuse_env_omits_require_new_environment_and_allows_existing_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import run_v02_gate
+
+    project = tmp_path / "project"
+    (project / "out").mkdir(parents=True)
+    existing_env = project / ".illm" / "envs" / "reused-gpu"
+    existing_env.mkdir(parents=True)
+    base_venv = tmp_path / "base-venv"
+    base_venv.mkdir()
+
+    monkeypatch.setattr(run_v02_gate, "PROJECT_ROOT", project)
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        run_v02_gate,
+        "_contract",
+        lambda: (
+            {"stateful-streaming-single-gpu-v1": "py312-linux-x86_64-cu126"},
+            {"bf16": "configs/models/v0_2.yaml"},
+            lambda _pid: {"bootstrap": {"kind": "bootstrap"}},
+        ),
+    )
+    monkeypatch.setattr(run_v02_gate, "phase_commands", lambda _pid, _out, device="cuda:0": {})
+    monkeypatch.setattr(run_v02_gate, "lock_digest", lambda _proj: "d" * 64)
+
+    captured_commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured_commands.append(command)
+        if any("bootstrap.py" in part for part in command):
+            manifest_path = Path(command[command.index("--write-manifest") + 1])
+            manifest_path.write_text(
+                json.dumps({
+                    "manifest_digest": "a" * 64,
+                    "project_root_digest": "b" * 64,
+                    "bootstrap_digest": "c" * 64,
+                }),
+                encoding="utf-8",
+            )
+        elif any("qualify_v02.py" in part for part in command):
+            qual_out = Path(command[command.index("--output") + 1])
+            qual_out.mkdir(parents=True, exist_ok=True)
+            (qual_out / "COMPLETE").write_text("complete\n", encoding="ascii")
+        return subprocess.CompletedProcess(command, 0, b"{}\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    output = project / "out" / "gate-reuse"
+    rc = run_v02_gate.run_gate([
+        "--profile", "reused-gpu",
+        "--profile-id", "stateful-streaming-single-gpu-v1",
+        "--output", str(output),
+        "--reuse-env",
+        "--reuse-venv", str(base_venv),
+    ])
+    assert rc == 0
+    bootstrap_cmd = captured_commands[0]
+    assert "--reuse-env" in bootstrap_cmd
+    assert "--reuse-venv" in bootstrap_cmd
+    assert "--require-new-environment" not in bootstrap_cmd
+    report = json.loads((output / "gate-report.json").read_text(encoding="utf-8"))
+    assert report["fresh_environment"] is False

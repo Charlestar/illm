@@ -14,9 +14,11 @@ from _toolchain_common import (
     SCHEMA_VERSION,
     TOOLCHAIN_FIELDS,
     ToolchainFailure,
+    assert_c_only_path,
     bootstrap_digest,
     environment_python,
     environment_entrypoint,
+    environment_site_packages,
     expected_package_versions,
     installed_packages_probe_code,
     is_within,
@@ -213,8 +215,55 @@ def _verify_manifest(manifest: dict[str, Any], expected_digest_file: Path | None
         if expected_digest != manifest["manifest_digest"]:
             raise ToolchainFailure("TOOLCHAIN_MISMATCH", "manifest digest sidecar mismatch")
     _verify_handshake(manifest, python, environment_root)
+    sentinel_path = environment_root / ".illm-toolchain.json"
+    try:
+        sentinel = json.loads(sentinel_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "environment sentinel is unreadable") from exc
+    if not isinstance(sentinel, dict):
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "environment sentinel must be an object")
+    reuse_base_venv = sentinel.get("reuse_base_venv", False)
+    if type(reuse_base_venv) is not bool:
+        raise ToolchainFailure("TOOLCHAIN_MISMATCH", "environment sentinel reuse_base_venv must be bool")
+    if reuse_base_venv:
+        base_venv_raw = sentinel.get("base_venv")
+        if not isinstance(base_venv_raw, str) or not base_venv_raw.strip():
+            raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused environment sentinel lacks base_venv")
+        base_venv = assert_c_only_path(Path(base_venv_raw), label="base_venv")
+        if (
+            not base_venv.is_dir()
+            or not environment_python(base_venv).is_file()
+            or not environment_site_packages(base_venv).is_dir()
+            or (
+                normalized_path(base_venv) != normalized_path(environment_root)
+                and (is_within(base_venv, environment_root) or is_within(environment_root, base_venv))
+            )
+        ):
+            raise ToolchainFailure("TOOLCHAIN_MISMATCH", "reused base_venv is missing or invalid", base_venv=str(base_venv))
+        if "artifact_cache" in manifest and base_venv != Path(str(manifest["artifact_cache"])).resolve():
+            raise ToolchainFailure(
+                "TOOLCHAIN_MISMATCH",
+                "reused base_venv does not match manifest artifact_cache",
+                base_venv=str(base_venv),
+                artifact_cache=str(manifest["artifact_cache"]),
+            )
+        base_probe = subprocess.run(
+            [str(environment_python(base_venv)), "-I", "-c", "import platform;print(platform.python_version())"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if base_probe.returncode != 0 or base_probe.stdout.strip() != manifest["python_version"]:
+            raise ToolchainFailure(
+                "TOOLCHAIN_MISMATCH",
+                "reused base_venv interpreter version mismatch",
+                expected=manifest["python_version"],
+                actual=base_probe.stdout.strip() if base_probe.returncode == 0 else None,
+            )
     if runtime_lock:
-        verify_runtime_cache(runtime_lock, Path(str(manifest["artifact_cache"])))
+        if not reuse_base_venv:
+            verify_runtime_cache(runtime_lock, Path(str(manifest["artifact_cache"])))
         if runtime_probe(python, runtime_lock) != manifest["runtime_probe"]:
             raise ToolchainFailure("TOOLCHAIN_MISMATCH", "runtime import/device probe identity mismatch")
     return project_root, environment_root
