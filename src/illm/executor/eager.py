@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -10,9 +11,18 @@ from torch import Tensor
 
 from illm.domain.errors import EmergencyAbandon
 from illm.executor.fence import CompletionFence, ImmediateFence, record_completion_fence
-from illm.kv_cache import ContiguousKVStore, KVLayoutSpec, KVWriteLease
+from illm.kv_cache import (
+    ContiguousKVStore,
+    KVLayoutSpec,
+    KVWriteLease,
+    PagedKVLayoutSpec,
+    PagedKVStore,
+    PagedWriteLease,
+    PageTable,
+)
 from illm.model.incremental import IncrementalDecoder
 from illm.model.loader import LoadedModel
+from illm.model.paged_attention import build_attention_plan_v1
 from illm.model.spec import ModelError
 from illm.numerical_policy import NumericalExecutionPolicyV1
 from illm.model.policy import PolicyDecoder
@@ -41,7 +51,7 @@ class ExecutionTicket:
     before_valid_tokens: int
     after_valid_tokens: int
     resource_refs: tuple[object, ...]
-    kv_write_lease: KVWriteLease | None
+    kv_write_lease: KVWriteLease | PagedWriteLease | None
     _owner: object
     _state: TicketState = "launched"
     _host_logits: tuple[float, ...] | None = None
@@ -71,14 +81,28 @@ class EagerExecutor:
     replaces that historical reference or silently changes the default.
     """
 
-    def __init__(self, loaded: LoadedModel, kv_mode: str, capacity: int, *,
-                 numerical_policy: NumericalExecutionPolicyV1 | None = None) -> None:
-        if kv_mode not in {"none", "contiguous"}:
-            raise ModelError("INVALID_ARGUMENT", "kv_mode must be none or contiguous", field="kv_mode")
+    def __init__(
+        self,
+        loaded: LoadedModel,
+        kv_mode: str,
+        capacity: int,
+        *,
+        numerical_policy: NumericalExecutionPolicyV1 | None = None,
+        page_size_tokens: int = 16,
+        max_kv_pages: int | None = None,
+        poison_free_slots: bool = False,
+    ) -> None:
+        if kv_mode not in {"none", "contiguous", "paged"}:
+            raise ModelError("INVALID_ARGUMENT", "kv_mode must be none, contiguous, or paged", field="kv_mode")
         if type(capacity) is not int or not 1 <= capacity <= min(
             loaded.max_context_tokens, loaded.spec.max_position_embeddings
         ):
             raise ModelError("INVALID_ARGUMENT", "executor capacity is outside model context contract", field="capacity")
+        if kv_mode == "paged":
+            if type(page_size_tokens) is not int or page_size_tokens < 1:
+                raise ModelError("INVALID_ARGUMENT", "page_size_tokens must be a positive integer", field="page_size_tokens")
+            if max_kv_pages is not None and (type(max_kv_pages) is not int or max_kv_pages < 1):
+                raise ModelError("INVALID_ARGUMENT", "max_kv_pages must be a positive integer", field="max_kv_pages")
         self.loaded = loaded
         self.kv_mode = kv_mode
         self.capacity = capacity
@@ -90,6 +114,8 @@ class EagerExecutor:
         self._closed = False
         self._unhealthy = False
         self._store: ContiguousKVStore | None = None
+        self._paged_store: PagedKVStore | None = None
+        self._paged_table: PageTable | None = None
         self._incremental: IncrementalDecoder | None = None
         self._policy_decoder: PolicyDecoder | None = None
         self.numerical_policy = numerical_policy
@@ -105,6 +131,17 @@ class EagerExecutor:
             layout = KVLayoutSpec.for_model(loaded.spec, device=str(self._device), capacity=capacity)
             self._store = ContiguousKVStore(layout)
             self._incremental = IncrementalDecoder(loaded.reference, layout)
+        elif kv_mode == "paged":
+            num_pages = math.ceil(capacity / page_size_tokens) if max_kv_pages is None else max_kv_pages
+            paged_layout = PagedKVLayoutSpec.for_model(
+                loaded.spec,
+                device=str(self._device),
+                page_size_tokens=page_size_tokens,
+                num_pages=num_pages,
+            )
+            self._paged_store = PagedKVStore(paged_layout, poison_free_slots=poison_free_slots)
+            self._paged_table = self._paged_store.register_request("eager-0")
+            self._incremental = IncrementalDecoder(loaded.reference, paged_layout)
 
     def _wrap_fence(self, fence: CompletionFence) -> CompletionFence:
         """Testing seam for a delayed fence wrapper; production is identity."""
@@ -131,7 +168,7 @@ class EagerExecutor:
         self,
         inputs: Tensor | None,
         logits: Tensor | None,
-        lease: KVWriteLease | None,
+        lease: KVWriteLease | PagedWriteLease | None,
         fence: CompletionFence | None,
         error: BaseException | None = None,
     ) -> None:
@@ -146,7 +183,7 @@ class EagerExecutor:
         self,
         inputs: Tensor | None,
         logits: Tensor | None,
-        lease: KVWriteLease | None,
+        lease: KVWriteLease | PagedWriteLease | None,
         original: BaseException,
     ) -> None:
         """Release a failed launch only after a new fence proves writers stopped.
@@ -184,7 +221,7 @@ class EagerExecutor:
     def launch(self, context_ids: tuple[int, ...]) -> ExecutionTicket:
         self._require_available()
         self._validate_context(context_ids)
-        lease: KVWriteLease | None = None
+        lease: KVWriteLease | PagedWriteLease | None = None
         inputs: Tensor | None = None
         logits: Tensor | None = None
         fence: CompletionFence | None = None
@@ -199,6 +236,33 @@ class EagerExecutor:
                 inputs = torch.tensor([query_ids], dtype=torch.int64, device=self._device)
                 logits = (self._policy_decoder.forward(inputs) if self._policy_decoder is not None
                           else self.loaded.reference.forward(inputs))
+            elif self.kv_mode == "paged":
+                paged_store = self._paged_store
+                paged_table = self._paged_table
+                incremental = self._incremental
+                if paged_store is None or paged_table is None or incremental is None:
+                    raise ModelError("EXECUTION_STATE_UNKNOWN", "paged executor lost its KV resources")
+                before = paged_table.valid_tokens
+                if before:
+                    if len(context_ids) != before + 1 or context_ids[:before] != paged_table.committed_token_ids:
+                        raise ModelError(
+                            "INVALID_ARGUMENT",
+                            "decode context must equal committed KV prefix plus exactly one query token",
+                        )
+                    query_ids = context_ids[before:]
+                else:
+                    query_ids = context_ids
+                lease = paged_store.begin_write(paged_table, query_ids)
+                after = lease.end
+                plan = build_attention_plan_v1(
+                    (lease,),
+                    is_prefill=(before == 0),
+                    page_size_tokens=paged_store.layout.page_size_tokens,
+                    attention_mask=None,
+                )
+                execution_started = True
+                inputs = torch.tensor([query_ids], dtype=torch.int64, device=self._device)
+                logits = incremental.forward_paged(inputs, lease, plan)
             else:
                 store = self._store
                 incremental = self._incremental
@@ -328,17 +392,33 @@ class EagerExecutor:
     @property
     def resource_status(self) -> ExecutorResourceStatus:
         store = self._store
+        paged = self._paged_store
         active = len(self._active)
         quarantined = len(self._quarantined)
+        if paged is not None:
+            kv_write_leases = paged.active_leases
+            kv_reserved_bytes = paged.in_use_bytes
+            kv_valid_tokens = paged.valid_tokens
+            kv_staged_tokens = paged.staged_tokens
+        elif store is not None:
+            kv_write_leases = store.active_leases
+            kv_reserved_bytes = store.allocated_bytes
+            kv_valid_tokens = store.valid_tokens
+            kv_staged_tokens = store.staged_tokens
+        else:
+            kv_write_leases = 0
+            kv_reserved_bytes = 0
+            kv_valid_tokens = 0
+            kv_staged_tokens = 0
         return ExecutorResourceStatus(
             active_tickets=active + quarantined,
             input_leases=active + sum(item.has_input for item in self._quarantined),
             output_leases=active + sum(item.has_output for item in self._quarantined),
             workspace_leases=active + quarantined,
-            kv_write_leases=store.active_leases if store is not None else 0,
-            kv_reserved_bytes=store.allocated_bytes if store is not None else 0,
-            kv_valid_tokens=store.valid_tokens if store is not None else 0,
-            kv_staged_tokens=store.staged_tokens if store is not None else 0,
+            kv_write_leases=kv_write_leases,
+            kv_reserved_bytes=kv_reserved_bytes,
+            kv_valid_tokens=kv_valid_tokens,
+            kv_staged_tokens=kv_staged_tokens,
         )
 
     def close(self) -> None:
@@ -351,6 +431,16 @@ class EagerExecutor:
             raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot close executor with quarantined launch resources")
         if self._store is not None:
             self._store.close()
+        if self._paged_store is not None:
+            if self._paged_table is not None and not self._paged_store.allocator.unhealthy:
+                try:
+                    self._paged_store.table_for("eager-0")
+                except ModelError:
+                    pass
+                else:
+                    self._paged_store.release_request("eager-0", ImmediateFence())
+            self._paged_store.close()
+            self._paged_table = None
         self._incremental = None
         self._policy_decoder = None
         self._closed = True

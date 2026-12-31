@@ -129,6 +129,16 @@ class ContiguousKVStore:
         lease._state = "aborted"
         self._active_lease = None
 
+    def _reset(self, *, poison: bool = False) -> None:
+        keys, values = self._require_open()
+        if self._active_lease is not None:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot reset KV store with an active append lease")
+        if poison:
+            keys.fill_(float("nan"))
+            values.fill_(float("nan"))
+        self._valid_tokens = 0
+        self._committed_token_ids = ()
+
     def close(self) -> None:
         if self._closed:
             return
@@ -171,3 +181,128 @@ class KVWriteLease:
 
     def abort(self, fence: CompletionFence) -> None:
         self._store._abort(self, fence)
+
+
+class ContiguousSlot:
+    """One preallocated slot in a :class:`ContiguousSlotPool`."""
+
+    def __init__(self, slot_id: int, store: ContiguousKVStore) -> None:
+        self.slot_id = slot_id
+        self.store = store
+        self.request_id: str | None = None
+
+    @property
+    def in_use(self) -> bool:
+        return self.request_id is not None
+
+
+class ContiguousSlotPool:
+    """Preallocated multi-slot contiguous KV pool for V0.3 continuous batching."""
+
+    def __init__(self, layout: KVLayoutSpec, max_slots: int) -> None:
+        if not isinstance(layout, KVLayoutSpec):
+            raise ModelError("INVALID_ARGUMENT", "layout must be a KVLayoutSpec")
+        if type(max_slots) is not int or max_slots < 1:
+            raise ModelError("INVALID_ARGUMENT", "max_slots must be a positive integer")
+        self.layout = layout
+        self.max_slots = max_slots
+        self._slots: tuple[ContiguousSlot, ...] = tuple(
+            ContiguousSlot(slot_id, ContiguousKVStore(layout)) for slot_id in range(max_slots)
+        )
+        self._by_request: dict[str, ContiguousSlot] = {}
+        self._closed = False
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise ModelError("INVALID_ARGUMENT", "contiguous slot pool is closed")
+
+    @property
+    def free_slots(self) -> int:
+        if self._closed:
+            return 0
+        return self.max_slots - len(self._by_request)
+
+    @property
+    def active_slots(self) -> int:
+        return len(self._by_request)
+
+    @property
+    def active_leases(self) -> int:
+        if self._closed:
+            return 0
+        return sum(slot.store.active_leases for slot in self._slots)
+
+    @property
+    def valid_tokens(self) -> int:
+        if self._closed:
+            return 0
+        return sum(slot.store.valid_tokens for slot in self._by_request.values())
+
+    @property
+    def staged_tokens(self) -> int:
+        if self._closed:
+            return 0
+        return sum(slot.store.staged_tokens for slot in self._slots)
+
+    @property
+    def total_pool_bytes(self) -> int:
+        if self._closed:
+            return 0
+        return self.max_slots * self.layout.reserved_bytes
+
+    @property
+    def in_use_bytes(self) -> int:
+        if self._closed:
+            return 0
+        return len(self._by_request) * self.layout.reserved_bytes
+
+    def acquire(self, request_id: str) -> ContiguousSlot:
+        self._require_open()
+        if not isinstance(request_id, str) or not request_id:
+            raise ModelError("INVALID_ARGUMENT", "request_id must be a nonempty string")
+        if request_id in self._by_request:
+            raise ModelError("INVALID_ARGUMENT", "request already holds a contiguous slot")
+        for slot in self._slots:
+            if slot.request_id is None:
+                if slot.store.active_leases != 0 or slot.store.valid_tokens != 0:
+                    raise ModelError("EXECUTION_STATE_UNKNOWN", "free slot is not at clean baseline")
+                slot.request_id = request_id
+                self._by_request[request_id] = slot
+                return slot
+        raise ModelError("RESOURCE_EXHAUSTED", "contiguous slot pool is full", field="max_slots")
+
+    def slot_for(self, request_id: str) -> ContiguousSlot:
+        self._require_open()
+        slot = self._by_request.get(request_id)
+        if slot is None:
+            raise ModelError("INVALID_ARGUMENT", "request does not hold a contiguous slot")
+        return slot
+
+    def release(self, slot_id: int, fence: CompletionFence | None = None, *, poison: bool = False) -> None:
+        self._require_open()
+        if type(slot_id) is not int or not 0 <= slot_id < self.max_slots:
+            raise ModelError("INVALID_ARGUMENT", "slot_id is out of range")
+        slot = self._slots[slot_id]
+        if slot.request_id is None:
+            raise ModelError("INVALID_ARGUMENT", "contiguous slot is not currently acquired")
+        if slot.store.active_leases != 0:
+            if fence is None:
+                raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot release contiguous slot with active KV lease")
+            if fence.is_complete() is not True:
+                raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot release contiguous slot before fence completes")
+            assert slot.store._active_lease is not None
+            slot.store._active_lease.abort(fence)
+        elif fence is not None and fence.is_complete() is not True:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot release contiguous slot before fence completes")
+        slot.store._reset(poison=poison)
+        self._by_request.pop(slot.request_id, None)
+        slot.request_id = None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if self._by_request or self.active_leases:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot close contiguous slot pool with active slots or leases")
+        for slot in self._slots:
+            slot.store.close()
+        self._closed = True

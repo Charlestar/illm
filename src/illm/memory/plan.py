@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from illm.kv_cache import KVLayoutSpec
+from illm.kv_cache import KVLayoutSpec, PagedKVLayoutSpec
 from illm.kv_cache.layout import DTYPE_BYTES
 from illm.model.loader import LoadedModel
 from illm.model.spec import ModelError, digest
@@ -37,12 +37,25 @@ class MemoryPlan:
     telemetry_bytes: int
     headroom_bytes: int
     required_bytes: int
+    max_active_sequences: int = 1
+    page_size_tokens: int | None = None
+    max_kv_pages: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version != 1:
             raise ModelError("INVALID_MODEL_CONFIG", "unsupported MemoryPlan schema")
-        if self.kv_mode not in {"none", "contiguous"}:
-            raise ModelError("INVALID_ARGUMENT", "MemoryPlan kv_mode must be none or contiguous")
+        if type(self.max_active_sequences) is not int or self.max_active_sequences < 1:
+            raise ModelError("INVALID_ARGUMENT", "MemoryPlan max_active_sequences must be a positive integer", field="max_active_sequences")
+        if self.kv_mode not in {"none", "contiguous", "paged"}:
+            raise ModelError("INVALID_ARGUMENT", "MemoryPlan kv_mode must be none, contiguous, or paged")
+        if self.kv_mode == "paged":
+            if type(self.page_size_tokens) is not int or self.page_size_tokens < 1:
+                raise ModelError("INVALID_ARGUMENT", "MemoryPlan page_size_tokens must be a positive integer", field="page_size_tokens")
+            if type(self.max_kv_pages) is not int or self.max_kv_pages < 1:
+                raise ModelError("INVALID_ARGUMENT", "MemoryPlan max_kv_pages must be a positive integer", field="max_kv_pages")
+        else:
+            if self.page_size_tokens is not None or self.max_kv_pages is not None:
+                raise ModelError("INVALID_ARGUMENT", "page_size_tokens and max_kv_pages require kv_mode='paged'")
         if (
             self.runtime_dtype not in DTYPE_BYTES
             or not isinstance(self.device, str)
@@ -105,7 +118,14 @@ class MemoryPlan:
             )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        if self.max_active_sequences == 1:
+            value.pop("max_active_sequences")
+        if self.page_size_tokens is None:
+            value.pop("page_size_tokens")
+        if self.max_kv_pages is None:
+            value.pop("max_kv_pages")
+        return value
 
     @property
     def digest(self) -> str:
@@ -120,13 +140,31 @@ def build_memory_plan(
     *,
     device: str | None = None,
     telemetry_bytes: int = 1024 * 1024,
+    max_active_sequences: int = 1,
+    max_step_tokens: int | None = None,
+    page_size_tokens: int | None = None,
+    max_kv_pages: int | None = None,
 ) -> MemoryPlan:
     """Build a plan without consulting allocator or live free-memory state."""
 
     spec = loaded.spec
     manifest = loaded.weight_manifest
-    if kv_mode not in {"none", "contiguous"}:
-        raise ModelError("INVALID_ARGUMENT", "kv_mode must be none or contiguous", field="kv_mode")
+    if kv_mode not in {"none", "contiguous", "paged"}:
+        raise ModelError("INVALID_ARGUMENT", "kv_mode must be none, contiguous, or paged", field="kv_mode")
+    if kv_mode != "paged" and (page_size_tokens is not None or max_kv_pages is not None):
+        raise ModelError("INVALID_ARGUMENT", "page_size_tokens and max_kv_pages require kv_mode='paged'")
+    if type(max_active_sequences) is not int or max_active_sequences < 1:
+        raise ModelError("INVALID_ARGUMENT", "max_active_sequences must be a positive integer", field="max_active_sequences")
+    if max_step_tokens is not None and (type(max_step_tokens) is not int or max_step_tokens < 1):
+        raise ModelError("INVALID_ARGUMENT", "max_step_tokens must be a positive integer or None", field="max_step_tokens")
+    if kv_mode == "paged":
+        eff_page_size: int | None = 16 if page_size_tokens is None else page_size_tokens
+        if type(eff_page_size) is not int or eff_page_size < 1:
+            raise ModelError("INVALID_ARGUMENT", "page_size_tokens must be a positive integer", field="page_size_tokens")
+        if max_kv_pages is not None and (type(max_kv_pages) is not int or max_kv_pages < 1):
+            raise ModelError("INVALID_ARGUMENT", "max_kv_pages must be a positive integer", field="max_kv_pages")
+    else:
+        eff_page_size = None
     if type(capacity) is not int or not 1 <= capacity <= min(loaded.max_context_tokens, spec.max_position_embeddings):
         raise ModelError("INVALID_ARGUMENT", "MemoryPlan capacity is outside model context contract", field="capacity")
     if type(memory_budget_bytes) is not int or memory_budget_bytes < 1:
@@ -174,13 +212,6 @@ def build_memory_plan(
         raise ModelError("INVALID_WEIGHTS", "weight manifest weights digest is invalid")
 
     dtype_bytes = DTYPE_BYTES[spec.runtime_dtype]
-    if kv_mode == "contiguous":
-        kv_layout = KVLayoutSpec.for_model(spec, device=device, capacity=capacity)
-        kv_layout_id = kv_layout.layout_id
-        kv_bytes = kv_layout.reserved_bytes
-    else:
-        kv_layout_id = spec.kv_layout_id
-        kv_bytes = 0
 
     # Conservative tensor-live-set planning for both full-context and cached
     # eager paths. Python loop locals can retain the preceding layer's tensors
@@ -195,21 +226,86 @@ def build_memory_plan(
         + 4 * (spec.num_attention_heads + 2 * spec.num_kv_heads) * spec.head_dim
     )
     attention_elements = 16 * spec.num_attention_heads * capacity * capacity
-    activation_bytes = _align_up((vector_elements + attention_elements) * calculation_bytes + 4 * capacity * capacity)
-    workspace_bytes = _align_up(
-        max(
-            8 * spec.num_attention_heads * capacity * capacity * 4,
-            4 * capacity * spec.intermediate_size * calculation_bytes,
-            64 * 1024 * 1024 if device.startswith("cuda") else 1024 * 1024,
+    if max_active_sequences == 1:
+        activation_bytes = _align_up((vector_elements + attention_elements) * calculation_bytes + 4 * capacity * capacity)
+        workspace_bytes = _align_up(
+            max(
+                8 * spec.num_attention_heads * capacity * capacity * 4,
+                4 * capacity * spec.intermediate_size * calculation_bytes,
+                64 * 1024 * 1024 if device.startswith("cuda") else 1024 * 1024,
+            )
         )
-    )
-    # Reference forward materializes [1,T,V], not only the final [V]. Include
-    # two whole logits buffers plus the exported final-row FP32/host scalars.
-    io_bytes = _align_up(2 * capacity * 8 + 2 * capacity * spec.vocab_size * dtype_bytes + 64 * spec.vocab_size)
-    # Required capture and in-memory canonical metadata scale with context;
-    # optional exporter ring capacity is bounded independently of token count.
-    telemetry_bytes = max(telemetry_bytes, capacity * 64 * 1024) if telemetry_bytes else 0
-    subtotal = weights_bytes + kv_bytes + activation_bytes + workspace_bytes + io_bytes + telemetry_bytes
+        # Reference forward materializes [1,T,V], not only the final [V]. Include
+        # two whole logits buffers plus the exported final-row FP32/host scalars.
+        io_bytes = _align_up(2 * capacity * 8 + 2 * capacity * spec.vocab_size * dtype_bytes + 64 * spec.vocab_size)
+        telemetry_bytes = max(telemetry_bytes, capacity * 64 * 1024) if telemetry_bytes else 0
+    else:
+        step_tokens = capacity if max_step_tokens is None else max(capacity, max_step_tokens)
+        activation_bytes = _align_up(
+            max_active_sequences * ((vector_elements + attention_elements) * calculation_bytes + 4 * capacity * capacity)
+        )
+        workspace_bytes = _align_up(
+            max(
+                max_active_sequences * 8 * spec.num_attention_heads * capacity * capacity * 4,
+                max_active_sequences * 4 * capacity * spec.intermediate_size * calculation_bytes,
+                64 * 1024 * 1024 if device.startswith("cuda") else 1024 * 1024,
+            )
+        )
+        io_bytes = _align_up(
+            2 * max_active_sequences * capacity * 8
+            + 2 * step_tokens * spec.vocab_size * dtype_bytes
+            + 64 * max_active_sequences * spec.vocab_size
+        )
+        telemetry_bytes = max(telemetry_bytes, max_active_sequences * capacity * 64 * 1024) if telemetry_bytes else 0
+
+    non_kv_subtotal = weights_bytes + activation_bytes + workspace_bytes + io_bytes + telemetry_bytes
+    resolved_max_kv_pages: int | None = None
+    if kv_mode == "contiguous":
+        kv_layout = KVLayoutSpec.for_model(spec, device=device, capacity=capacity)
+        kv_layout_id = kv_layout.layout_id
+        kv_bytes = kv_layout.reserved_bytes * max_active_sequences
+    elif kv_mode == "paged":
+        assert eff_page_size is not None
+        bytes_per_page = 2 * spec.num_layers * spec.num_kv_heads * eff_page_size * spec.head_dim * dtype_bytes
+        if max_kv_pages is None:
+            non_kv_headroom = _align_up((non_kv_subtotal + 9) // 10)
+            remaining = memory_budget_bytes - (non_kv_subtotal + non_kv_headroom)
+            if remaining < bytes_per_page:
+                raise ModelError(
+                    "RESOURCE_EXHAUSTED",
+                    "memory budget leaves insufficient room for even one KV page",
+                    field="max_kv_pages",
+                )
+            pages = max(1, (memory_budget_bytes * 10 // 11 - non_kv_subtotal) // bytes_per_page + 2)
+            pages = min(pages, remaining // bytes_per_page)
+            while pages >= 1:
+                cand_subtotal = non_kv_subtotal + pages * bytes_per_page
+                cand_total = cand_subtotal + _align_up((cand_subtotal + 9) // 10)
+                if cand_total <= memory_budget_bytes:
+                    break
+                pages -= 1
+            if pages < 1:
+                raise ModelError(
+                    "RESOURCE_EXHAUSTED",
+                    "memory budget leaves insufficient room for even one KV page",
+                    field="max_kv_pages",
+                )
+            resolved_max_kv_pages = pages
+        else:
+            resolved_max_kv_pages = max_kv_pages
+        paged_layout = PagedKVLayoutSpec.for_model(
+            spec,
+            device=device,
+            page_size_tokens=eff_page_size,
+            num_pages=resolved_max_kv_pages,
+        )
+        kv_layout_id = paged_layout.layout_id
+        kv_bytes = paged_layout.reserved_bytes
+    else:
+        kv_layout_id = spec.kv_layout_id
+        kv_bytes = 0
+
+    subtotal = non_kv_subtotal + kv_bytes
     headroom_bytes = _align_up((subtotal + 9) // 10)
     required_bytes = subtotal + headroom_bytes
     return MemoryPlan(
@@ -231,4 +327,7 @@ def build_memory_plan(
         telemetry_bytes=telemetry_bytes,
         headroom_bytes=headroom_bytes,
         required_bytes=required_bytes,
+        max_active_sequences=max_active_sequences,
+        page_size_tokens=eff_page_size,
+        max_kv_pages=resolved_max_kv_pages,
     )

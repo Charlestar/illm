@@ -9,6 +9,18 @@ class EmergencyAbandon(KeyboardInterrupt):
     """Second-interrupt control flow: quarantine, do not wait for another fence."""
 
 
+class TerminalOutcome(str, Enum):
+    """Canonical accepted-request terminal outcomes across V0.2+."""
+
+    FINISHED = "FINISHED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+    DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
+
+
+TERMINAL_OUTCOMES: tuple[str, ...] = tuple(outcome.value for outcome in TerminalOutcome)
+
+
 class ErrorCode(str, Enum):
     INVALID_ARGUMENT = "INVALID_ARGUMENT"
     TOOLCHAIN_MISMATCH = "TOOLCHAIN_MISMATCH"
