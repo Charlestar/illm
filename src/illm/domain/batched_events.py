@@ -85,6 +85,7 @@ class BatchedEventKind(IntEnum):
     KV_SNAPSHOT = 3319
 
     QUEUE_COUNTER = 3400
+    CAPTURE_TRUNCATED = 3401
 
     @property
     def wire_name(self) -> str:
@@ -134,6 +135,7 @@ _WIRE_NAMES: dict[BatchedEventKind, str] = {
     BatchedEventKind.KV_PAGE_EVICTED: "kv.page_evicted",
     BatchedEventKind.KV_SNAPSHOT: "kv.snapshot",
     BatchedEventKind.QUEUE_COUNTER: "queue.counter",
+    BatchedEventKind.CAPTURE_TRUNCATED: "capture.truncated",
 }
 
 _REPLAY_CRITICAL_KINDS = frozenset({
@@ -347,6 +349,13 @@ REQUIRED_PAYLOAD_FIELDS_V03: dict[BatchedEventKind, frozenset[str]] = {
         "extents",
     }),
     BatchedEventKind.QUEUE_COUNTER: frozenset({"queued_requests", "queued_tokens", "active_requests"}),
+    BatchedEventKind.CAPTURE_TRUNCATED: frozenset({
+        "reason",
+        "replay_capability",
+        "critical_event_drop_count",
+        "noncritical_event_drop_count",
+        "bundle_bytes",
+    }),
 }
 
 
@@ -508,7 +517,7 @@ def _freeze(value: Any) -> Any:
 
 def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dict[str, Any]:
     result = validate_metadata(payload, name="payload")
-    if 3310 <= int(kind) <= 3399:
+    if 3310 <= int(kind) <= 3399 or kind is BatchedEventKind.CAPTURE_TRUNCATED:
         validate_no_forbidden_v07_keys(result, path="payload")
     else:
         validate_no_forbidden_v06_keys(result, path="payload")
@@ -662,6 +671,17 @@ def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dic
         for idx, ext in enumerate(result["extents"]):
             if "ownership" in ext:
                 validate_four_field_ownership_mapping(ext["ownership"], path=f"payload.extents[{idx}].ownership")
+    if kind is BatchedEventKind.CAPTURE_TRUNCATED:
+        if not isinstance(result["reason"], str) or not result["reason"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "capture.truncated reason must be a nonempty string")
+        if result["replay_capability"] not in {"R0", "R1", "NON_REPLAYABLE"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "capture.truncated replay_capability is invalid")
+        for int_key in ("critical_event_drop_count", "noncritical_event_drop_count", "bundle_bytes"):
+            if type(result[int_key]) is not int or result[int_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"capture.truncated {int_key} must be nonnegative")
+        if "truncated_at_seq_no" in result and result["truncated_at_seq_no"] is not None:
+            if type(result["truncated_at_seq_no"]) is not int or result["truncated_at_seq_no"] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, "capture.truncated truncated_at_seq_no must be nonnegative")
     return result
 
 

@@ -70,6 +70,17 @@ def add_streaming_commands(
     run.add_argument("--memory-budget-bytes", type=int, default=DEFAULT_MEMORY_BUDGET_BYTES)
     run.add_argument("--request-id", default="req-0001")
     run.add_argument("--capture", type=Path)
+    run.add_argument(
+        "--capture-profile",
+        choices=("off", "metrics", "request-r0", "engine-r1"),
+        default=None,
+    )
+    run.add_argument("--checkpoint-interval-steps", type=int, default=100)
+    run.add_argument(
+        "--input-capture-mode",
+        choices=("metadata_only", "equality_only"),
+        default="metadata_only",
+    )
     run.add_argument("--telemetry", choices=("off", "metrics", "request", "ops"), default="metrics")
     run.add_argument("--cancel-after-tokens", type=int)
 
@@ -108,6 +119,23 @@ def add_streaming_commands(
     workload_run.add_argument("--prefix-eviction", dest="prefix_cache_eviction", choices=("none", "lru_leaf_v1"), default=None)
     workload_run.add_argument("--prefix-cache-max-pages", type=int, default=None)
     workload_run.add_argument("--capture", type=Path)
+    workload_run.add_argument(
+        "--capture-profile",
+        choices=("off", "metrics", "request-r0", "engine-r1"),
+        default=None,
+    )
+    workload_run.add_argument("--checkpoint-interval-steps", type=int, default=100)
+    workload_run.add_argument(
+        "--input-capture-mode",
+        choices=("metadata_only", "equality_only"),
+        default="metadata_only",
+    )
+    workload_run.add_argument("--max-bundle-bytes", type=int, default=None)
+    workload_run.add_argument("--max-capture-duration-s", type=float, default=None)
+
+    ui = subparsers.add_parser("ui")
+    ui.add_argument("--capture", type=Path, default=None)
+    ui.add_argument("--offline", action="store_true")
 
 
 def dispatch(args: argparse.Namespace) -> int | None:
@@ -125,6 +153,8 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _inspect_kv(args)
     if args.command == "workload" and args.workload_command == "run":
         return _workload_run(args)
+    if args.command == "ui":
+        return _ui(args)
     return None
 
 
@@ -191,6 +221,11 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         value = getattr(args, attr_name, None)
         if value is not None and (type(value) is not int or value < 1):
             raise IllmError(ErrorCode.INVALID_ARGUMENT, f"{flag_name} must be positive")
+    ckpt_interval = getattr(args, "checkpoint_interval_steps", 100)
+    if type(ckpt_interval) is not int or not (1 <= ckpt_interval <= 10000):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--checkpoint-interval-steps must be in [1, 10000]")
+    if getattr(args, "capture_profile", None) == "engine-r1" and getattr(args, "capture", None) is None:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--capture-profile engine-r1 requires --capture <dir>")
 
 
 @dataclass(slots=True)
@@ -324,6 +359,26 @@ def _run(args: argparse.Namespace) -> int:
     tiebreak_val = getattr(args, "prefix_tiebreak", None)
     if tiebreak_val is not None:
         extra_options["prefix_tiebreak"] = "prefix_tiebreak_v1" if tiebreak_val == "on" else "off"
+
+    capture_profile = getattr(args, "capture_profile", None)
+    request_capture = args.capture
+    if capture_profile in {"engine-r1", "metrics"}:
+        extra_options["capture_profile"] = capture_profile
+        if args.capture is not None:
+            extra_options["capture_path"] = args.capture
+        ckpt_interval = getattr(args, "checkpoint_interval_steps", 100)
+        if ckpt_interval != 100:
+            extra_options["checkpoint_interval_steps"] = ckpt_interval
+        input_capture_mode = getattr(args, "input_capture_mode", "metadata_only")
+        if input_capture_mode != "metadata_only":
+            extra_options["input_capture_mode"] = input_capture_mode
+        request_capture = None
+    elif capture_profile == "off":
+        extra_options["capture_profile"] = "off"
+        request_capture = None
+    elif capture_profile == "request-r0":
+        extra_options["capture_profile"] = "request-r0"
+
     engine = Engine(
         model=model,
         device=args.device,
@@ -353,7 +408,7 @@ def _run(args: argparse.Namespace) -> int:
             sampling=sampling,
             request_id=args.request_id,
             add_bos=args.add_bos,
-            capture=args.capture,
+            capture=request_capture,
             telemetry=args.telemetry,
         )
         controller = _InterruptController(engine, request.request_id)
@@ -612,12 +667,51 @@ def _read_workload_json(path: Path) -> dict[str, Any]:
     return parsed
 
 
+def _ui(args: argparse.Namespace) -> NoReturn:
+    raise IllmError(
+        ErrorCode.UNSUPPORTED,
+        "offline Web UI three views are deferred per V0.8 R2 lightweight scope; "
+        "use 'illm replay <capture> --mode trace|state|query' or '--export-chrome-trace'",
+        {
+            "capture": None if getattr(args, "capture", None) is None else str(args.capture),
+            "offline": bool(getattr(args, "offline", False)),
+            "deferred_scope": "v0.8_r2_lightweight_observability",
+            "recommended_commands": [
+                "illm replay <capture> --mode trace",
+                "illm replay <capture> --mode state --assert-state-digest",
+                "illm replay <capture> --mode query",
+                "illm replay <capture> --mode trace --export-chrome-trace <path>",
+            ],
+        },
+    )
+
+
 def _workload_run(args: argparse.Namespace) -> int:
     if args.chunk_size_tokens is not None and (type(args.chunk_size_tokens) is not int or args.chunk_size_tokens < 1):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "--chunk-size-tokens must be positive")
     prefix_max_pages = getattr(args, "prefix_cache_max_pages", None)
     if prefix_max_pages is not None and (type(prefix_max_pages) is not int or prefix_max_pages < 1):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "--prefix-cache-max-pages must be positive")
+    ckpt_interval = getattr(args, "checkpoint_interval_steps", 100)
+    if type(ckpt_interval) is not int or not (1 <= ckpt_interval <= 10000):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--checkpoint-interval-steps must be in [1, 10000]")
+    capture_profile = getattr(args, "capture_profile", None)
+    if capture_profile == "engine-r1" and args.capture is None:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--capture-profile engine-r1 requires --capture <dir>")
+
+    max_bundle_bytes = getattr(args, "max_bundle_bytes", None)
+    max_capture_duration_s = getattr(args, "max_capture_duration_s", None)
+    capture_quotas = None
+    if max_bundle_bytes is not None or max_capture_duration_s is not None:
+        from illm.capture.engine_r1 import CaptureQuotaConfig
+
+        quota_kwargs: dict[str, Any] = {}
+        if max_bundle_bytes is not None:
+            quota_kwargs["max_bundle_bytes"] = max_bundle_bytes
+        if max_capture_duration_s is not None:
+            quota_kwargs["max_capture_duration_s"] = max_capture_duration_s
+        capture_quotas = CaptureQuotaConfig(**quota_kwargs)
+
     workload = _read_workload_json(args.workload_json)
     engine_cfg = dict(workload.get("engine") or {})
     if args.prefill_mode is not None:
@@ -637,9 +731,18 @@ def _workload_run(args: argparse.Namespace) -> int:
     engine_cfg.setdefault("kv_mode", "paged")
     engine_cfg.setdefault("batching_mode", "continuous_sync")
 
+    r1_capture_kwargs: dict[str, Any] = {}
+    if capture_profile in {"engine-r1", "metrics"} and args.capture is not None:
+        r1_capture_kwargs["capture_profile"] = capture_profile
+        r1_capture_kwargs["capture_path"] = args.capture
+        r1_capture_kwargs["checkpoint_interval_steps"] = ckpt_interval
+        r1_capture_kwargs["input_capture_mode"] = getattr(args, "input_capture_mode", "metadata_only")
+        if capture_quotas is not None:
+            r1_capture_kwargs["capture_quotas"] = capture_quotas
+
     model = args.model or str(workload.get("default_model") or "fixture:tiny-decoder")
     Engine, GenerationRequest, _MetadataChunk, _TokenChunk, _TerminalChunk = _streaming_api()
-    engine = Engine(model=model, device=args.device, **engine_cfg)
+    engine = Engine(model=model, device=args.device, **engine_cfg, **r1_capture_kwargs)
     try:
         req_specs = workload["requests"]
 
@@ -679,7 +782,13 @@ def _workload_run(args: argparse.Namespace) -> int:
             results = [fut.result() for fut in futures]
 
         capture_manifest_digest: str | None = None
-        if args.capture is not None:
+        r1_status: dict[str, Any] | None = None
+        if capture_profile in {"engine-r1", "metrics"} and args.capture is not None:
+            manifest = engine.finalize_r1_capture()
+            if manifest is not None and "manifest_digest" in manifest:
+                capture_manifest_digest = str(manifest["manifest_digest"])
+            r1_status = engine.r1_capture_status
+        elif args.capture is not None and capture_profile in {None, "request-r0"}:
             manifest = engine.export_schedule_capture(args.capture)
             capture_manifest_digest = str(manifest["manifest_digest"])
 
@@ -711,6 +820,10 @@ def _workload_run(args: argparse.Namespace) -> int:
             "resource_status": resource_status,
             "paged_status": paged_status,
         }
+        if capture_profile is not None:
+            summary["capture_profile"] = capture_profile
+        if r1_status is not None:
+            summary["r1_capture_status"] = r1_status
         if prefix_cache_status is not None or engine_cfg.get("prefix_index_mode", "none") != "none":
             summary["prefix_cache_status"] = prefix_cache_status
         print(canonical_json_text(summary))

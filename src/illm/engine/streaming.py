@@ -24,6 +24,7 @@ from typing import Any, Generator, Sequence
 
 from illm import __version__
 from illm.canonical import canonical_json_bytes, sha256_json
+from illm.capture.engine_r1 import CaptureQuotaConfig
 from illm.capture.schedule import ScheduleCaptureSession, build_schedule_inspection_report
 from illm.capture.streaming import StreamingCaptureSession
 from illm.capture.policy_streaming import PolicyStreamingCaptureSession
@@ -34,6 +35,11 @@ from illm.domain.streaming_events import StreamingEvent, StreamingEventKind as K
 from illm.domain.policy_events import PolicyStreamingEvent
 from illm.engine.admission import AdmissionConfig, HardAdmission
 from illm.engine.facade import as_illm_error
+from illm.engine.r1_observer import (
+    EngineR1Observer,
+    VALID_CAPTURE_PROFILES,
+    VALID_INPUT_CAPTURE_MODES,
+)
 from illm.engine.streaming_contracts import (
     CancelResult, GenerationRequest, GenerationResult, MetadataChunk, StreamChunk,
     TerminalChunk, TokenChunk,
@@ -285,7 +291,37 @@ class Engine:
                  prefix_namespace: str = "engine-local-default",
                  prefix_namespace_salt: str = "",
                  require_explicit_prefix_namespace: bool = False,
-                 enable_prefix_cache: bool = False) -> None:
+                 enable_prefix_cache: bool = False,
+                 capture_profile: str = "off",
+                 capture_path: Path | None = None,
+                 checkpoint_interval_steps: int = 100,
+                 input_capture_mode: str = "metadata_only",
+                 capture_quotas: CaptureQuotaConfig | None = None) -> None:
+        if not isinstance(capture_profile, str) or capture_profile not in VALID_CAPTURE_PROFILES:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"capture_profile must be one of {sorted(VALID_CAPTURE_PROFILES)}",
+                {"capture_profile": capture_profile},
+            )
+        if type(checkpoint_interval_steps) is not int or not (1 <= checkpoint_interval_steps <= 10000):
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "checkpoint_interval_steps must be an integer in [1, 10000]",
+                {"checkpoint_interval_steps": checkpoint_interval_steps},
+            )
+        if not isinstance(input_capture_mode, str) or input_capture_mode not in VALID_INPUT_CAPTURE_MODES:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"input_capture_mode must be one of {sorted(VALID_INPUT_CAPTURE_MODES)}",
+                {"input_capture_mode": input_capture_mode},
+            )
+        if capture_quotas is not None and not isinstance(capture_quotas, CaptureQuotaConfig):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "capture_quotas must be CaptureQuotaConfig or None")
+        eff_capture_path: Path | None = None
+        if capture_path is not None:
+            if not isinstance(capture_path, (str, Path)) or not str(capture_path):
+                raise IllmError(ErrorCode.INVALID_ARGUMENT, "capture_path must be a nonempty Path or None")
+            eff_capture_path = Path(capture_path)
         if type(enable_prefix_cache) is not bool:
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "enable_prefix_cache must be bool")
         if prefix_index_mode is not None:
@@ -380,6 +416,12 @@ class Engine:
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "max_prefill_tokens_per_step must be a positive integer or None")
 
         use_batching = batching_mode == "continuous_sync" or max_active_sequences > 1
+        if capture_profile == "engine-r1" and (kv_mode != "paged" or not use_batching):
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                "capture_profile='engine-r1' strictly requires kv_mode='paged' and continuous batching",
+                {"kv_mode": kv_mode, "batching_mode": batching_mode, "max_active_sequences": max_active_sequences},
+            )
         if eff_prefix_index_mode == "radix" and (kv_mode != "paged" or not use_batching):
             raise IllmError(
                 ErrorCode.UNSUPPORTED,
@@ -725,6 +767,20 @@ class Engine:
                 self._slot_pool = ContiguousSlotPool(layout, max_active_sequences)
                 incremental = IncrementalDecoder(self._loaded.reference, layout)
                 self._batched_executor = BatchedEagerExecutor(self._loaded, self._slot_pool, incremental)
+
+        self._capture_profile = capture_profile
+        self._r1_observer: EngineR1Observer | None = None
+        if capture_profile == "engine-r1" or (capture_profile == "metrics" and eff_capture_path is not None):
+            self._r1_observer = EngineR1Observer(
+                self,
+                capture_profile=capture_profile,
+                capture_path=eff_capture_path,
+                checkpoint_interval_steps=checkpoint_interval_steps,
+                input_capture_mode=input_capture_mode,
+                capture_quotas=capture_quotas,
+            )
+
+        if use_batching:
             self._scheduler_thread = Thread(
                 target=self._scheduler_loop,
                 name="illm-v03-scheduler",
@@ -797,6 +853,27 @@ class Engine:
     def exporter_status(self) -> dict[str, int]:
         return {"error_count": self._bus.exporter_error_count, "copy_drop_count": self._bus.exporter_drop_count,
                 "queue_high_watermark": self._bus.exporter_queue_high_watermark}
+
+    @property
+    def r1_capture_status(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            if self._r1_observer is None:
+                return None
+            return self._r1_observer.status_summary
+
+    def finalize_r1_capture(self) -> dict[str, Any] | None:
+        """Finalize and return Capture Bundle v1 manifest/status (or None if capture_profile is off/R0)."""
+        with self._state_lock:
+            if self._r1_observer is None:
+                return None
+            return self._r1_observer.finalize()
+
+    def export_r1_capture(self, path: Path | str) -> dict[str, Any]:
+        """Materialize and finalize a Capture Bundle v1 for an engine-r1 session without initial capture_path."""
+        with self._state_lock:
+            if self._r1_observer is None:
+                raise IllmError(ErrorCode.UNSUPPORTED, "export_r1_capture requires capture_profile='engine-r1'")
+            return self._r1_observer.export_to(path)
 
     @property
     def observations(self) -> tuple[RequestObservation, ...]:
@@ -985,6 +1062,8 @@ class Engine:
         intent: EvictionIntentV1,
         *,
         eviction_reason: str,
+        emit_r1: bool = True,
+        bump_snapshot_version: bool = False,
     ) -> EvictResult:
         assert isinstance(self._prefix_index, RadixPrefixIndex) and self._paged_store is not None
         res = self._prefix_index.evict_leaf(intent, self._paged_store)
@@ -1043,9 +1122,16 @@ class Engine:
             },
         )
         self._prefix_evictions += 1
+        if bump_snapshot_version:
+            self._snapshot_version += 1
+        if emit_r1 and self._r1_observer is not None:
+            self._r1_observer.on_prefix_evict_leaf(
+                res,
+                snapshot_version=(self._snapshot_version if bump_snapshot_version else None),
+            )
         return res
 
-    def _maybe_publish_prefix_pages(self, rt: _BatchedRequestRuntime) -> None:
+    def _maybe_publish_prefix_pages(self, rt: _BatchedRequestRuntime, *, committed_tokens_override: int | None = None) -> None:
         if (
             self._prefix_index_mode != "radix"
             or self._prefix_drain_latched
@@ -1059,7 +1145,8 @@ class Engine:
         assert isinstance(self._prefix_index, RadixPrefixIndex)
         rid = rt.request.request_id
         page_size = self._page_size_tokens
-        aligned_tokens = (rt.committed_context_tokens // page_size) * page_size
+        ctx_tokens = rt.committed_context_tokens if committed_tokens_override is None else committed_tokens_override
+        aligned_tokens = (ctx_tokens // page_size) * page_size
         num_aligned_pages = aligned_tokens // page_size
         if num_aligned_pages < 1:
             return
@@ -1126,6 +1213,8 @@ class Engine:
                 },
                 telemetry=rt.request.telemetry,
             )
+            if self._r1_observer is not None:
+                self._r1_observer.on_prefix_inserted(outcome)
 
     def _run_prefix_lookup_if_needed(
         self,
@@ -1207,6 +1296,8 @@ class Engine:
             },
             telemetry=rt.request.telemetry,
         )
+        if self._r1_observer is not None:
+            self._r1_observer.on_prefix_lookup(rt, is_preempted=is_preempted)
 
     def drain_prefix_cache(self, *, wait: bool = False) -> dict[str, Any]:
         """Drain all cached prefix extents via iterative LRU leaf eviction."""
@@ -1242,6 +1333,8 @@ class Engine:
             assert isinstance(self._prefix_index, RadixPrefixIndex)
             evicted_extents = 0
             evicted_pages = 0
+            drained_extent_ids: list[str] = []
+            drained_page_ids: list[int] = []
             while True:
                 snap = self._prefix_index.snapshot()
                 if not snap.extents:
@@ -1262,7 +1355,7 @@ class Engine:
                             "cached_pages": snap.cached_pages,
                         },
                     )
-                ev_res = self._execute_evict_leaf(intents[0], eviction_reason="drain_prefix_cache")
+                ev_res = self._execute_evict_leaf(intents[0], eviction_reason="drain_prefix_cache", emit_r1=False)
                 if not ev_res.evicted:
                     self._prefix_drain_clean = False
                     self._unhealthy = True
@@ -1272,6 +1365,8 @@ class Engine:
                     )
                 evicted_extents += 1
                 evicted_pages += len(ev_res.handles)
+                drained_extent_ids.append(ev_res.extent_id)
+                drained_page_ids.extend(h.page_id for h in ev_res.handles)
                 self._snapshot_version += 1
             self._paged_store.allocator.reclaim_completed()
             final_snap = self._prefix_index.snapshot()
@@ -1280,6 +1375,14 @@ class Engine:
             active_inflight = sum(len(rec.inflight_tickets) for rec in alloc._records)
             active_owners = sum(1 for rec in alloc._records if rec.cache_owner is not None)
             self._emit_kv_snapshot(step_id=self._step_id)
+            if self._r1_observer is not None and drained_extent_ids:
+                drained_new_epochs = [alloc.page_epoch(pid) for pid in drained_page_ids]
+                self._r1_observer.on_prefix_cache_drained(
+                    evicted_extent_ids=drained_extent_ids,
+                    evicted_page_ids=drained_page_ids,
+                    new_epochs=drained_new_epochs,
+                    index_version_after=final_snap.index_version,
+                )
             self._prefix_drain_clean = (
                 len(final_snap.extents) == 0
                 and final_snap.cached_pages == 0
@@ -1507,6 +1610,8 @@ class Engine:
                                {"allocation_id": "kv-0", "capacity_tokens": self.capacity,
                                 "allocated_bytes": self.memory_plan.kv_bytes})
                     runtime.allocation_announced = True
+                if self._r1_observer is not None:
+                    self._r1_observer.record_single_request_workload(runtime)
             return runtime
         except EmergencyAbandon:
             self._unhealthy = True
@@ -1552,6 +1657,8 @@ class Engine:
                 event_type = PolicyStreamingEvent if self.numerical_policy is not None else StreamingEvent
                 event = event_type("stateful-engine", len(runtime.events), perf_counter_ns(), kind, payload)
             runtime.events.append(event)
+            if self._r1_observer is not None:
+                self._r1_observer.record_event(event.to_dict())
             if runtime.request.telemetry in {"request", "ops"}:
                 self._bus.emit(DomainEvent("stateful-export-copy", event.producer_seq_no, event.monotonic_ns,
                                           EventKind.DIAGNOSTIC, {"streaming_event": event.to_dict()}))
@@ -1594,6 +1701,8 @@ class Engine:
                     self._phase_batched(batched, "CANCEL_PENDING")
                     self._decided_batched(batched)
                     self._emit_batched_event(BK.REQUEST_CANCEL_REQUESTED, {"request_id": request_id, "cancellation_id": cancellation_id})
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_request_cancel_requested(request_id, cancellation_id)
                     self._wakeup_cond.notify_all()
                 return CancelResult(
                     request_id,
@@ -1737,6 +1846,8 @@ class Engine:
                 self._quarantine.append(runtime)
             runtime.capture_broken = True
             runtime.capture_error = runtime.capture_error or reason
+            if self._r1_observer is not None:
+                self._r1_observer.mark_incomplete(reason)
             self._incomplete(runtime, reason)
             self._terminals[runtime.request.request_id] = (runtime.outcome or "FAILED", False, runtime.cancellation_id)
 
@@ -1788,44 +1899,48 @@ class Engine:
             # A later client interrupt cannot un-complete an already fenced
             # inference or erase its legitimate server latency observation.
             self._terminals[runtime.request.request_id] = (runtime.outcome, True, runtime.cancellation_id)
-            self._observations.append(RequestObservation(runtime.request.request_id, runtime.accepted_ns,
-                                                         tuple(runtime.token_ready_ns), terminal_ready_ns,
-                                                         runtime.outcome, None, None, None, "host.perf_counter_ns", None))
-            runtime.terminal_ready = True
-            manifest_digest = None
-            if runtime.session is not None and not runtime.capture_broken:
-                try:
-                    manifest_digest = str(runtime.session.finalize()["manifest_digest"])
-                except Exception:
-                    runtime.capture_broken = True
-                    runtime.capture_error = "CAPTURE_FINALIZATION_FAILED"
-                    self._incomplete(runtime, runtime.capture_error)
-            elif runtime.session is not None:
-                self._incomplete(runtime, runtime.capture_error or "CAPTURE_INCOMPLETE")
-            result = GenerationResult(
-                runtime.request.request_id, runtime.input_ids, runtime.output, runtime.detokenizer.text,
-                runtime.outcome, runtime.finish_reason, runtime.error_code, runtime.request.sampling.actual_seed,
-                self.model_spec_id, runtime.request.sampling.digest, self.kv_mode,
-                runtime.sampling.next_output_position, runtime.sampling.rng_draws_consumed,
-                tuple((address.absolute_output_pos, address.draw_kind, address.draw_index)
-                      for address in runtime.sampling.committed_draw_addresses),
-                tuple(runtime.query_tokens), tuple(runtime.valid_counts),
-                {"active_requests": 0, "reservations": 0, "quarantined_requests": 0, **status},
-                {"clock_domain": "host.perf_counter_ns", "accepted_ns": runtime.accepted_ns,
-                 "token_ready_ns": list(runtime.token_ready_ns), "terminal_ready_ns": terminal_ready_ns,
-                 "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
-                 "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
-                 "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
-                 "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
-                 "telemetry": runtime.request.telemetry, "evidence_kind": "measured"},
-                manifest_digest, runtime.capture_error, len(runtime.events), self.numerical_policy,
-                self._execution_binding, self.memory_plan.digest if self.numerical_policy is not None else None,
-            )
-            runtime.result = result
-            self._last_result = result
-            self._last_events = tuple(runtime.events)
-            return TerminalChunk(runtime.request.request_id, runtime.outcome, runtime.finish_reason,
-                                 runtime.error_code, final_delta, terminal_ready_ns, result)
+        if self._r1_observer is not None:
+            self._r1_observer.on_terminal_ready(runtime)
+        self._observations.append(RequestObservation(runtime.request.request_id, runtime.accepted_ns,
+                                                     tuple(runtime.token_ready_ns), terminal_ready_ns,
+                                                     runtime.outcome, None, None, None, "host.perf_counter_ns", None))
+        runtime.terminal_ready = True
+        manifest_digest = None
+        if runtime.session is not None and not runtime.capture_broken:
+            try:
+                manifest_digest = str(runtime.session.finalize()["manifest_digest"])
+            except Exception:
+                runtime.capture_broken = True
+                runtime.capture_error = "CAPTURE_FINALIZATION_FAILED"
+                self._incomplete(runtime, runtime.capture_error)
+        elif runtime.session is not None:
+            self._incomplete(runtime, runtime.capture_error or "CAPTURE_INCOMPLETE")
+        result = GenerationResult(
+            runtime.request.request_id, runtime.input_ids, runtime.output, runtime.detokenizer.text,
+            runtime.outcome, runtime.finish_reason, runtime.error_code, runtime.request.sampling.actual_seed,
+            self.model_spec_id, runtime.request.sampling.digest, self.kv_mode,
+            runtime.sampling.next_output_position, runtime.sampling.rng_draws_consumed,
+            tuple((address.absolute_output_pos, address.draw_kind, address.draw_index)
+                  for address in runtime.sampling.committed_draw_addresses),
+            tuple(runtime.query_tokens), tuple(runtime.valid_counts),
+            {"active_requests": 0, "reservations": 0, "quarantined_requests": 0, **status},
+            {"clock_domain": "host.perf_counter_ns", "accepted_ns": runtime.accepted_ns,
+             "token_ready_ns": list(runtime.token_ready_ns), "terminal_ready_ns": terminal_ready_ns,
+             "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
+             "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
+             "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
+             "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
+             "telemetry": runtime.request.telemetry, "evidence_kind": "measured"},
+            manifest_digest, runtime.capture_error, len(runtime.events), self.numerical_policy,
+            self._execution_binding, self.memory_plan.digest if self.numerical_policy is not None else None,
+        )
+        runtime.result = result
+        self._last_result = result
+        self._last_events = tuple(runtime.events)
+        if self._r1_observer is not None:
+            self._r1_observer.record_single_request_output(runtime)
+        return TerminalChunk(runtime.request.request_id, runtime.outcome, runtime.finish_reason,
+                             runtime.error_code, final_delta, terminal_ready_ns, result)
 
     def _release_gate(self, runtime: _RequestRuntime) -> None:
         with self._state_lock:
@@ -1912,6 +2027,8 @@ class Engine:
                             {"reason": "SINGLE_ACTIVE_LIMIT"})
         try:
             self._closed = True
+            if self._r1_observer is not None:
+                self._r1_observer.finalize()
             return self._bus.close(timeout) and not self._quarantine
         finally:
             self._gate.release()
@@ -1932,6 +2049,8 @@ class Engine:
             )
             self._batched_seq += 1
             self._batched_events.append(event)
+            if self._r1_observer is not None:
+                self._r1_observer.record_event(event)
             if telemetry in {"request", "ops"}:
                 self._bus.emit(
                     DomainEvent(
@@ -2042,6 +2161,8 @@ class Engine:
                     BK.REQUEST_REJECTED,
                     {"request_id": request.request_id, "error_code": error.code.value, "reason": "ENGINE_DRAINING"},
                 )
+                if self._r1_observer is not None:
+                    self._r1_observer.on_request_rejected(request.request_id, error.code.value, "ENGINE_DRAINING")
                 raise error
             if request.request_id in self._seen_ids:
                 error = IllmError(ErrorCode.INVALID_ARGUMENT, "request_id cannot be reused in this engine lifetime")
@@ -2232,6 +2353,8 @@ class Engine:
                     },
                     telemetry=request.telemetry,
                 )
+                if self._r1_observer is not None:
+                    self._r1_observer.on_request_enqueued_and_accepted(runtime)
                 if outcome.latch_changed:
                     self._emit_batched_event(
                         BK.ENGINE_OVERLOADED,
@@ -2261,6 +2384,8 @@ class Engine:
                     {"request_id": request.request_id, "error_code": error.code.value, "reason": reason},
                     telemetry=request.telemetry,
                 )
+                if self._r1_observer is not None:
+                    self._r1_observer.on_request_rejected(request.request_id, error.code.value, reason)
             raise error from exc
 
     def _stream_batched(self, request: GenerationRequest) -> Generator[StreamChunk, None, None]:
@@ -2322,6 +2447,81 @@ class Engine:
         """Testing hook invoked after planning/preparing and before launch."""
         del plan
 
+    def _rollback_prepared_r1(self, group: PreparedGroup) -> None:
+        assert self._batched_executor is not None
+        if self._r1_observer is None or self._paged_store is None:
+            self._batched_executor.rollback_prepared(group)
+            return
+        aborted_info: list[tuple[str, tuple[PageHandleV1, ...]]] = []
+        for row_idx, rid in enumerate(group.request_ids):
+            lease = group.leases[row_idx]
+            added = int(getattr(lease, "newly_allocated_pages", 0))
+            if added > 0 and getattr(lease, "state", None) == "staged" and rid in self._paged_store._tables:
+                tbl_pages = self._paged_store.table_for(rid).pages
+                aborted_info.append((rid, tbl_pages[len(tbl_pages) - added :]))
+        self._batched_executor.rollback_prepared(group)
+        last_abort_idx = len(aborted_info) - 1
+        for idx, (rid, detached_hs) in enumerate(aborted_info):
+            reclaimed_hs = [
+                self._paged_store.allocator.page_handle(h.page_id)
+                for h in detached_hs
+                if self._paged_store.allocator.page_state(h.page_id) == "FREE"
+            ]
+            self._r1_observer.on_write_aborted_suffix(
+                rid,
+                detached_hs,
+                reclaimed_hs,
+                check_live=(idx == last_abort_idx),
+            )
+
+    def _abort_row_r1(self, group: PreparedGroup, row_idx: int) -> None:
+        assert self._batched_executor is not None
+        if self._r1_observer is None or self._paged_store is None:
+            self._batched_executor.abort_row(group, row_idx)
+            return
+        rid = group.request_ids[row_idx]
+        lease = group.leases[row_idx]
+        added = int(getattr(lease, "newly_allocated_pages", 0))
+        detached_hs: tuple[PageHandleV1, ...] = ()
+        if added > 0 and getattr(lease, "state", None) == "staged" and rid in self._paged_store._tables:
+            tbl_pages = self._paged_store.table_for(rid).pages
+            detached_hs = tbl_pages[len(tbl_pages) - added :]
+        self._batched_executor.abort_row(group, row_idx)
+        if detached_hs:
+            reclaimed_hs = [
+                self._paged_store.allocator.page_handle(h.page_id)
+                for h in detached_hs
+                if self._paged_store.allocator.page_state(h.page_id) == "FREE"
+            ]
+            self._r1_observer.on_write_aborted_suffix(rid, detached_hs, reclaimed_hs)
+
+    def _finish_group_r1(self, group: PreparedGroup) -> None:
+        assert self._batched_executor is not None
+        if self._r1_observer is not None and self._paged_store is not None:
+            aborted_info: list[tuple[str, tuple[PageHandleV1, ...]]] = []
+            for row_idx, rid in enumerate(group.request_ids):
+                lease = group.leases[row_idx]
+                added = int(getattr(lease, "newly_allocated_pages", 0))
+                if added > 0 and getattr(lease, "state", None) == "staged" and rid in self._paged_store._tables:
+                    tbl_pages = self._paged_store.table_for(rid).pages
+                    aborted_info.append((rid, tbl_pages[len(tbl_pages) - added :]))
+            self._batched_executor.finish_group(group)
+            last_abort_idx = len(aborted_info) - 1
+            for idx, (rid, detached_hs) in enumerate(aborted_info):
+                reclaimed_hs = [
+                    self._paged_store.allocator.page_handle(h.page_id)
+                    for h in detached_hs
+                    if self._paged_store.allocator.page_state(h.page_id) == "FREE"
+                ]
+                self._r1_observer.on_write_aborted_suffix(
+                    rid,
+                    detached_hs,
+                    reclaimed_hs,
+                    check_live=(idx == last_abort_idx),
+                )
+        else:
+            self._batched_executor.finish_group(group)
+
     def _finalize_batched_runtime(self, runtime: _BatchedRequestRuntime) -> None:
         """Must be called with self._state_lock held and slots/leases already released."""
         if runtime.terminal_ready:
@@ -2372,6 +2572,8 @@ class Engine:
             telemetry=runtime.request.telemetry,
         )
         self._terminals[runtime.request.request_id] = (runtime.outcome, True, runtime.cancellation_id)
+        if self._r1_observer is not None:
+            self._r1_observer.on_terminal_ready(runtime)
         self._observations.append(
             RequestObservation(
                 runtime.request.request_id,
@@ -2530,11 +2732,19 @@ class Engine:
         )
         runtime.done_event.set()
 
-    def _release_batched_slot(self, runtime: _BatchedRequestRuntime) -> None:
+    def _release_batched_slot(self, runtime: _BatchedRequestRuntime, *, emit_r1: bool = True) -> None:
         if self._paged_store is not None:
             if runtime.paged_registered:
                 rid = runtime.request.request_id
                 lease_snapshots = self._snapshot_cached_leases_for_table(rid)
+                prev_tbl = self._paged_store.table_for(rid)
+                prev_pages = prev_tbl.pages
+                had_pages = len(prev_pages) > 0
+                prev_tv = (
+                    max(0, prev_tbl.table_version - self._r1_observer._non_structural_tv.get(rid, 0))
+                    if self._r1_observer is not None
+                    else 0
+                )
                 detached = self._paged_store.release_request(rid, ImmediateFence())
                 runtime.paged_registered = False
                 runtime.request_lease_id = None
@@ -2543,6 +2753,18 @@ class Engine:
                 slot_id = runtime.slot_id if runtime.slot_id is not None else 0
                 runtime.slot_id = None
                 self._emit_lease_released_events(rid, lease_snapshots, telemetry=runtime.request.telemetry)
+                if emit_r1 and self._r1_observer is not None:
+                    reclaimed_handles = [
+                        self._paged_store.allocator.page_handle(h.page_id)
+                        for h in prev_pages
+                        if self._paged_store.allocator.page_state(h.page_id) == "FREE"
+                    ]
+                    self._r1_observer.on_pages_released_for_terminal(
+                        runtime,
+                        reclaimed_handles,
+                        had_pages=had_pages,
+                        prev_table_version=prev_tv,
+                    )
                 released_bytes = len(detached) * self._paged_store.layout.bytes_per_page
                 if runtime.announced_allocations:
                     for alloc_id, _seg_pages, seg_bytes in runtime.announced_allocations:
@@ -2625,6 +2847,8 @@ class Engine:
                 self._quarantine_batch.append(runtime)
             runtime.capture_broken = True
             runtime.capture_error = runtime.capture_error or reason
+            if self._r1_observer is not None:
+                self._r1_observer.mark_incomplete(reason)
             if runtime.session is not None:
                 try:
                     runtime.session.mark_incomplete(
@@ -2762,6 +2986,8 @@ class Engine:
             self._phase_batched(rt, "PREEMPT_PENDING")
             rt.pending_preemption_intent = intent
             self._snapshot_version += 1
+            if self._r1_observer is not None:
+                self._r1_observer.on_preempt_pending(rid)
             self._record_preemption_event(
                 "request.preempt_pending",
                 {
@@ -2775,6 +3001,7 @@ class Engine:
             self._wakeup_cond.notify_all()
             return "PREEMPT_PENDING"
         lease_snapshots = self._snapshot_cached_leases_for_table(rid)
+        had_empty_table = len(table.pages) == 0
         ok, detached = self._paged_store.preempt_detach_and_reclaim(
             table,
             expected_table_version=intent.expected_table_version,
@@ -2792,6 +3019,8 @@ class Engine:
             self._phase_batched(rt, "PREEMPT_PENDING")
             rt.pending_preemption_intent = intent
             self._snapshot_version += 1
+            if self._r1_observer is not None:
+                self._r1_observer.on_preempt_pending(rid)
             self._record_preemption_event(
                 "request.preempt_pending",
                 {
@@ -2805,13 +3034,15 @@ class Engine:
             self._wakeup_cond.notify_all()
             return "PREEMPT_PENDING"
         self._emit_lease_released_events(rid, lease_snapshots, telemetry=rt.request.telemetry)
-        self._finish_preempt_transition(rt, detached)
+        self._finish_preempt_transition(rt, detached, had_empty_table=had_empty_table)
         return "PREEMPTED"
 
     def _finish_preempt_transition(
         self,
         rt: _BatchedRequestRuntime,
         detached: tuple[PageHandleV1, ...],
+        *,
+        had_empty_table: bool = False,
     ) -> None:
         assert self._paged_store is not None
         rid = rt.request.request_id
@@ -2852,6 +3083,8 @@ class Engine:
         self._active_batch.pop(rid, None)
         self._preempted[rid] = rt
         self._snapshot_version += 1
+        if self._r1_observer is not None:
+            self._r1_observer.on_preempted(rt, detached, had_empty_table=had_empty_table)
         self._emit_batched_event(
             BK.KV_SLOT_RELEASED,
             {
@@ -2895,11 +3128,12 @@ class Engine:
         if rt.in_flight or self._paged_store.has_unresolved_fences(table, extra_fences):
             return False
         lease_snapshots = self._snapshot_cached_leases_for_table(rid)
+        had_empty_table = len(table.pages) == 0
         ok, detached = self._paged_store.preempt_detach_and_reclaim(table)
         if not ok:
             return False
         self._emit_lease_released_events(rid, lease_snapshots, telemetry=rt.request.telemetry)
-        self._finish_preempt_transition(rt, detached)
+        self._finish_preempt_transition(rt, detached, had_empty_table=had_empty_table)
         return True
 
     def _ensure_paged_allocation_announced(self, rt: _BatchedRequestRuntime) -> str:
@@ -3020,6 +3254,8 @@ class Engine:
             },
             telemetry=rt.request.telemetry,
         )
+        if self._r1_observer is not None:
+            self._r1_observer.on_token_committed(rt, query_tokens_count=query_tokens_count)
 
         token_chunk = TokenChunk(
             rid, position, proposal.token_id, delta, ready, rt.kv_valid_tokens, len(rt.output)
@@ -3033,15 +3269,23 @@ class Engine:
             )
             self._phase_batched(rt, "CANCEL_PENDING")
             self._decided_batched(rt)
+            if self._r1_observer is not None:
+                self._r1_observer.on_request_cancel_requested(rid, rt.cancellation_id)
         elif proposal.token_id == self._loaded.spec.eos_token_id:
             rt.outcome, rt.finish_reason = "FINISHED", "EOS"
             self._decided_batched(rt)
+            if self._r1_observer is not None:
+                self._r1_observer.on_terminal_decided(rt)
         elif len(rt.output) == rt.request.max_new_tokens:
             rt.outcome, rt.finish_reason = "FINISHED", "MAX_NEW_TOKENS"
             self._decided_batched(rt)
+            if self._r1_observer is not None:
+                self._r1_observer.on_terminal_decided(rt)
 
         if rt.outcome is not None:
             self._active_batch.pop(rid, None)
+            if self._r1_observer is not None:
+                self._r1_observer.begin_terminal_release(rt, "active")
             self._release_batched_slot(rt)
             self._finalize_batched_runtime(rt)
         return True
@@ -3099,16 +3343,26 @@ class Engine:
 
                     # 1. Finalize any cancelled waiting or preempted requests without touching launch.
                     cancelled_waiting = [req_id for req_id, rt in self._waiting.items() if rt.outcome is not None]
+                    cancelled_preempted = [req_id for req_id, rt in self._preempted.items() if rt.outcome is not None]
+                    step1_snapshot_bumped = False
                     for req_id in cancelled_waiting:
                         rt = self._waiting.pop(req_id)
+                        if self._r1_observer is not None:
+                            self._r1_observer.begin_terminal_release(rt, "waiting")
+                        if not step1_snapshot_bumped:
+                            self._snapshot_version += 1
+                            step1_snapshot_bumped = True
                         self._finalize_batched_runtime(rt)
-                    cancelled_preempted = [req_id for req_id, rt in self._preempted.items() if rt.outcome is not None]
                     for req_id in cancelled_preempted:
                         rt = self._preempted.pop(req_id)
+                        if self._r1_observer is not None:
+                            self._r1_observer.begin_terminal_release(rt, "preempted")
                         self._release_batched_slot(rt)
+                        if not step1_snapshot_bumped:
+                            self._snapshot_version += 1
+                            step1_snapshot_bumped = True
                         self._finalize_batched_runtime(rt)
                     if cancelled_waiting or cancelled_preempted:
-                        self._snapshot_version += 1
                         self._refresh_admission_watermarks()
                         self._wakeup_cond.notify_all()
                         continue
@@ -3128,11 +3382,14 @@ class Engine:
                             if rt.in_flight or self._paged_store.has_unresolved_fences(table, extra_fences):
                                 continue
                         self._active_batch.pop(req_id)
+                        if self._r1_observer is not None:
+                            self._r1_observer.begin_terminal_release(rt, "active")
                         self._release_batched_slot(rt)
+                        if not terminal_active_done:
+                            self._snapshot_version += 1
+                            terminal_active_done = True
                         self._finalize_batched_runtime(rt)
-                        terminal_active_done = True
                     if terminal_active_done:
-                        self._snapshot_version += 1
                         self._wakeup_cond.notify_all()
                         continue
 
@@ -3164,7 +3421,11 @@ class Engine:
                             rt.outcome = "FAILED"
                             rt.error_code = err.code.value
                             self._decided_batched(rt)
+                            if self._r1_observer is not None:
+                                self._r1_observer.on_terminal_decided(rt)
                             self._active_batch.pop(rid, None)
+                            if self._r1_observer is not None:
+                                self._r1_observer.begin_terminal_release(rt, "active")
                             self._release_batched_slot(rt)
                             self._finalize_batched_runtime(rt)
                             continue
@@ -3174,8 +3435,11 @@ class Engine:
                     if not self._waiting and not self._preempted and not self._active_batch:
                         if self._prefix_index_mode == "radix":
                             self._emit_kv_snapshot(step_id=self._step_id)
+                        old_step_2c = self._step_id
                         self._step_id += 1
                         self._snapshot_version += 1
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_step_committed(old_step_2c)
                         self._refresh_admission_watermarks()
                         self._wakeup_cond.notify_all()
                         continue
@@ -3542,10 +3806,13 @@ class Engine:
                                 lru_seq=ext_snap.lru_seq,
                                 reason="LRU_LEAF_EVICTION",
                             )
-                            ev_res = self._execute_evict_leaf(ev_intent, eviction_reason="lru_leaf_v1")
+                            ev_res = self._execute_evict_leaf(
+                                ev_intent,
+                                eviction_reason="lru_leaf_v1",
+                                bump_snapshot_version=True,
+                            )
                             if ev_res.evicted:
                                 expected_evict_ver = ev_res.index_version_after
-                                self._snapshot_version += 1
                             else:
                                 break
 
@@ -3571,7 +3838,12 @@ class Engine:
                                 plan_record["rolled_back"] = True
                                 plan_record["rollback_reason"] = "PREEMPTION_DEFERRED"
                                 plan_record["mixed_rows"] = []
+                                old_step_pre = self._step_id
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_plan_rolled_back(plan.step_id)
                                 self._step_id += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_step_committed(old_step_pre)
                                 continue
                             if any(
                                 rid not in self._active_batch or self._active_batch[rid].phase == "PREEMPT_PENDING"
@@ -3590,7 +3862,12 @@ class Engine:
                                 plan_record["rolled_back"] = True
                                 plan_record["rollback_reason"] = "PREEMPTION_DEFERRED"
                                 plan_record["mixed_rows"] = []
+                                old_step_pre = self._step_id
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_plan_rolled_back(plan.step_id)
                                 self._step_id += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_step_committed(old_step_pre)
                                 continue
 
                     if plan.decode_group is None and plan.prefill_group is None and plan.mixed_group is None:
@@ -3628,10 +3905,18 @@ class Engine:
                                 victim.outcome = "FAILED"
                                 victim.error_code = ErrorCode.RESOURCE_EXHAUSTED.value
                                 self._decided_batched(victim)
+                                self._snapshot_version += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.begin_terminal_release(victim, "active")
+                                    self._r1_observer.on_resource_exhausted(
+                                        victim.request.request_id, ErrorCode.RESOURCE_EXHAUSTED.value
+                                    )
                                 self._release_batched_slot(victim)
                                 self._finalize_batched_runtime(victim)
-                                self._snapshot_version += 1
+                                old_step_dead = self._step_id
                                 self._step_id += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_step_committed(old_step_dead)
                                 self._refresh_admission_watermarks()
                                 continue
                             if not self._active_batch:
@@ -3643,21 +3928,32 @@ class Engine:
                                     > self._max_kv_pages
                                 ]
                                 if oversized_preempted:
+                                    self._snapshot_version += 1
                                     for rt in oversized_preempted:
                                         self._preempted.pop(rt.request.request_id, None)
                                         rt.outcome = "FAILED"
                                         rt.error_code = ErrorCode.RESOURCE_EXHAUSTED.value
                                         self._decided_batched(rt)
+                                        if self._r1_observer is not None:
+                                            self._r1_observer.begin_terminal_release(rt, "preempted")
+                                            self._r1_observer.on_resource_exhausted(
+                                                rt.request.request_id, ErrorCode.RESOURCE_EXHAUSTED.value
+                                            )
                                         self._release_batched_slot(rt)
                                         self._finalize_batched_runtime(rt)
-                                    self._snapshot_version += 1
+                                    old_step_ov = self._step_id
                                     self._step_id += 1
+                                    if self._r1_observer is not None:
+                                        self._r1_observer.on_step_committed(old_step_ov)
                                     self._refresh_admission_watermarks()
                                     continue
+                        waiting_increments: dict[str, int] = {}
                         for rt in self._waiting.values():
                             rt.waiting_steps += 1
+                            waiting_increments[rt.request.request_id] = 1
                         for rt in self._preempted.values():
                             rt.waiting_steps += 1
+                            waiting_increments[rt.request.request_id] = 1
                         for rid, rt in self._active_batch.items():
                             if (
                                 rt.outcome is None
@@ -3666,11 +3962,17 @@ class Engine:
                                 and rid not in stepped_this_cycle
                             ):
                                 rt.waiting_steps += 1
+                                waiting_increments[rid] = 1
                         if waiting_on_fence or (
                             self._paged_store is not None and self._paged_store.allocator.pending_free_pages > 0
                         ):
                             self._wakeup_cond.wait(timeout=0.01)
+                        if self._r1_observer is not None and waiting_increments:
+                            self._r1_observer.on_waiting_steps_advanced(waiting_increments)
+                        old_step_idle = self._step_id
                         self._step_id += 1
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_step_committed(old_step_idle)
                         continue
 
                     # 4. Prepare homogeneous/mixed groups & atomically acquire KV slots/tables for prefill/recompute.
@@ -3683,20 +3985,38 @@ class Engine:
                         ]
                         if len(needing_page) > self._paged_store.allocator.free_pages:
                             excess = len(needing_page) - self._paged_store.allocator.free_pages
+                            self._snapshot_version += 1
                             for rt in sorted(needing_page, key=lambda item: (-item.enqueue_seq_no, item.request.request_id))[:excess]:
                                 self._active_batch.pop(rt.request.request_id, None)
                                 rt.outcome = "FAILED"
                                 rt.error_code = ErrorCode.RESOURCE_EXHAUSTED.value
                                 self._decided_batched(rt)
+                                if self._r1_observer is not None:
+                                    self._r1_observer.begin_terminal_release(rt, "active")
+                                    self._r1_observer.on_resource_exhausted(
+                                        rt.request.request_id, ErrorCode.RESOURCE_EXHAUSTED.value
+                                    )
                                 self._release_batched_slot(rt)
                                 self._finalize_batched_runtime(rt)
-                            self._snapshot_version += 1
+                            old_step_dec = self._step_id
                             self._step_id += 1
+                            if self._r1_observer is not None:
+                                self._r1_observer.on_step_committed(old_step_dec)
                             self._refresh_admission_watermarks()
                             continue
 
+                    decode_prev_counts: dict[str, int] = {}
+                    prefill_prev_counts: dict[str, int] = {}
+                    mixed_prev_counts: dict[str, int] = {}
+                    activated_requests_r1: dict[str, str] = {}
                     try:
                         if plan.decode_group is not None:
+                            if self._r1_observer is not None and self._paged_store is not None:
+                                decode_prev_counts = {
+                                    rid: len(self._paged_store.table_for(rid).pages)
+                                    for rid in plan.decode_group.request_ids
+                                    if rid in self._paged_store._tables
+                                }
                             decode_contexts = [
                                 (*self._active_batch[rid].input_ids, *self._active_batch[rid].output)
                                 for rid in plan.decode_group.request_ids
@@ -3718,6 +4038,14 @@ class Engine:
                                     "total_compute_tokens": plan.decode_group.total_compute_tokens,
                                 },
                             )
+                            if self._r1_observer is not None and decode_prepared is not None:
+                                if plan.prefill_group is None and plan.mixed_group is None:
+                                    self._r1_observer.on_batch_planned(plan, activated_requests={})
+                                self._r1_observer.on_pages_allocated_for_group(
+                                    decode_prepared,
+                                    decode_prev_counts,
+                                    check_live=(plan.prefill_group is None and plan.mixed_group is None),
+                                )
 
                         if plan.prefill_group is not None:
                             if self._paged_store is not None:
@@ -3747,6 +4075,7 @@ class Engine:
                                         self._phase_batched(rt, "RECOMPUTING")
                                     else:
                                         self._waiting.pop(rid)
+                                        self._phase_batched(rt, "PREFILLING")
                                     rt.waiting_steps = 0
                                     self._active_batch[rid] = rt
                                     ctx_len = len(rt.input_ids) + len(rt.output)
@@ -3786,6 +4115,7 @@ class Engine:
                                     newly_acquired_prefill.append(rt)
                                 for rt in newly_acquired_prefill:
                                     self._waiting.pop(rt.request.request_id)
+                                    self._phase_batched(rt, "PREFILLING")
                                     rt.waiting_steps = 0
                                     self._active_batch[rt.request.request_id] = rt
                                     if rt.session is not None or rt.request.telemetry in {"request", "ops"}:
@@ -3809,12 +4139,23 @@ class Engine:
                                         },
                                         telemetry=rt.request.telemetry,
                                     )
+                            for rt in newly_acquired_prefill:
+                                rid = rt.request.request_id
+                                activated_requests_r1[rid] = rt.phase
+                            if self._r1_observer is not None:
+                                self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
                             prefill_contexts = [
                                 (*self._active_batch[rid].input_ids, *self._active_batch[rid].output)
                                 if self._active_batch[rid].is_recomputing
                                 else self._active_batch[rid].input_ids
                                 for rid in plan.prefill_group.request_ids
                             ]
+                            if self._r1_observer is not None and self._paged_store is not None:
+                                prefill_prev_counts = {
+                                    rid: len(self._paged_store.table_for(rid).pages)
+                                    for rid in plan.prefill_group.request_ids
+                                    if rid in self._paged_store._tables
+                                }
                             prefill_prepared = self._batched_executor.prepare_group(
                                 group_id=plan.prefill_group.group_id,
                                 kind="full_prefill",
@@ -3832,6 +4173,8 @@ class Engine:
                                     "total_compute_tokens": plan.prefill_group.total_compute_tokens,
                                 },
                             )
+                            if self._r1_observer is not None and prefill_prepared is not None:
+                                self._r1_observer.on_pages_allocated_for_group(prefill_prepared, prefill_prev_counts)
 
                         if plan.mixed_group is not None:
                             assert self._paged_store is not None and self._page_size_tokens is not None
@@ -3900,6 +4243,14 @@ class Engine:
                                     rt_cand.acquired_extent_ids = acquired_extents
                                     rt_cand.kv_valid_tokens = rt_cand.active_reusable_prefix_tokens
                                     rt_cand.committed_context_tokens = rt_cand.active_reusable_prefix_tokens
+                                    if self._r1_observer is not None:
+                                        self._r1_observer.on_prefix_lease_acquired(
+                                            rt_cand,
+                                            lease_id=lease_id,
+                                            acquired_extents=acquired_extents,
+                                            prefix_handles=prefix_handles,
+                                            ver_after=ver_after,
+                                        )
                                     tx_id = self._next_tx_id("tx-acq")
                                     handles_by_ext: dict[str, list[PageHandleV1]] = {}
                                     for h in prefix_handles:
@@ -3944,6 +4295,7 @@ class Engine:
                                     newly_acquired_prefill.append(rt_cand)
                                     self._phase_batched(rt_cand, "RECOMPUTING")
                                     self._active_batch[rid] = rt_cand
+                                    activated_requests_r1[rid] = rt_cand.phase
                                     ctx_len = len(rt_cand.input_ids) + len(rt_cand.output)
                                     alloc_bytes = (
                                         max(0, math.ceil(ctx_len / self._page_size_tokens) - (rt_cand.active_reusable_prefix_tokens // self._page_size_tokens))
@@ -3978,6 +4330,7 @@ class Engine:
                                     newly_acquired_prefill.append(rt_cand)
                                     self._phase_batched(rt_cand, "PREFILLING")
                                     self._active_batch[rid] = rt_cand
+                                    activated_requests_r1[rid] = rt_cand.phase
                                     alloc_bytes = (
                                         max(0, math.ceil(len(rt_cand.input_ids) / self._page_size_tokens) - (rt_cand.active_reusable_prefix_tokens // self._page_size_tokens))
                                         * self._paged_store.layout.bytes_per_page
@@ -3994,14 +4347,18 @@ class Engine:
                                     )
 
                             if stale_acquire_reason is not None:
+                                if self._r1_observer is not None and activated_requests_r1:
+                                    self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
                                 if decode_prepared is not None:
-                                    self._batched_executor.rollback_prepared(decode_prepared)
+                                    self._rollback_prepared_r1(decode_prepared)
                                 if prefill_prepared is not None:
-                                    self._batched_executor.rollback_prepared(prefill_prepared)
+                                    self._rollback_prepared_r1(prefill_prepared)
+                                waiting_rb: list[str] = []
+                                recomputing_rb: list[str] = []
                                 for rt_acq in newly_acquired_prefill:
                                     acq_rid = rt_acq.request.request_id
                                     self._active_batch.pop(acq_rid, None)
-                                    self._release_batched_slot(rt_acq)
+                                    self._release_batched_slot(rt_acq, emit_r1=False)
                                     rt_acq.kv_valid_tokens = 0
                                     rt_acq.committed_context_tokens = 0
                                     rt_acq.active_matched_prefix_tokens = 0
@@ -4013,9 +4370,11 @@ class Engine:
                                         rt_acq.phase = "PREEMPTED"
                                         rt_acq.is_recomputing = False
                                         self._preempted[acq_rid] = rt_acq
+                                        recomputing_rb.append(acq_rid)
                                     else:
                                         rt_acq.phase = "WAITING"
                                         self._waiting[acq_rid] = rt_acq
+                                        waiting_rb.append(acq_rid)
                                 if newly_acquired_prefill:
                                     self._waiting = dict(
                                         sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
@@ -4035,9 +4394,27 @@ class Engine:
                                         "reason": stale_acquire_reason,
                                     },
                                 )
-                                self._step_id += 1
+                                old_step_sa = self._step_id
                                 self._snapshot_version += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_plan_rolled_back(plan.step_id)
+                                    if waiting_rb or recomputing_rb:
+                                        self._r1_observer.on_stale_plan_rollback_requeued(
+                                            waiting_ids=waiting_rb,
+                                            recomputing_ids=recomputing_rb,
+                                        )
+                                self._step_id += 1
+                                if self._r1_observer is not None:
+                                    self._r1_observer.on_step_committed(old_step_sa)
                                 continue
+
+                            if self._r1_observer is not None:
+                                self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
+                                mixed_prev_counts = {
+                                    rid: len(self._paged_store.table_for(rid).pages)
+                                    for rid in plan.mixed_group.request_ids
+                                    if rid in self._paged_store._tables
+                                }
 
                             exec_chunk_specs = tuple(
                                 ChunkRangeSpec(
@@ -4066,6 +4443,8 @@ class Engine:
                                 token_slices=token_slices,
                                 snapshot_version=plan.snapshot_version,
                             )
+                            if self._r1_observer is not None and mixed_prepared is not None:
+                                self._r1_observer.on_pages_allocated_for_group(mixed_prepared, mixed_prev_counts)
                             self._emit_batched_event(
                                 BK.SCHEDULER_BATCH_FORMED,
                                 {
@@ -4112,10 +4491,13 @@ class Engine:
                             chunks_planned_emitted = True
 
                         # Increment waiting_steps on remaining deferred waiting, preempted, and active prefill/recompute requests
+                        step4_increments: dict[str, int] = {}
                         for rt in self._waiting.values():
                             rt.waiting_steps += 1
+                            step4_increments[rt.request.request_id] = 1
                         for rt in self._preempted.values():
                             rt.waiting_steps += 1
+                            step4_increments[rt.request.request_id] = 1
                         planned_prefill_ids: set[str] = set()
                         if plan.prefill_group is not None:
                             planned_prefill_ids.update(plan.prefill_group.request_ids)
@@ -4132,16 +4514,19 @@ class Engine:
                                 and rid not in stepped_this_cycle
                             ):
                                 rt.waiting_steps += 1
+                                step4_increments[rid] = 1
+                        if self._r1_observer is not None and step4_increments:
+                            self._r1_observer.on_waiting_steps_advanced(step4_increments)
 
                         prepared_version = self._snapshot_version
                     except Exception as exc:
                         err = _error(exc)
                         if decode_prepared is not None:
-                            self._batched_executor.rollback_prepared(decode_prepared)
+                            self._rollback_prepared_r1(decode_prepared)
                         if prefill_prepared is not None:
-                            self._batched_executor.rollback_prepared(prefill_prepared)
+                            self._rollback_prepared_r1(prefill_prepared)
                         if mixed_prepared is not None:
-                            self._batched_executor.rollback_prepared(mixed_prepared)
+                            self._rollback_prepared_r1(mixed_prepared)
                         if chunks_planned_emitted:
                             for row in plan.mixed_rows:
                                 if row.row_type in {"prefill", "recompute"}:
@@ -4163,6 +4548,15 @@ class Engine:
                                             "plan_digest": plan.plan_digest,
                                         },
                                     )
+                                    if self._r1_observer is not None:
+                                        self._r1_observer.on_chunk_aborted(
+                                            request_id=row.request_id,
+                                            row_type=row.row_type,
+                                            start_token=row.start_token,
+                                            end_token=row.end_token,
+                                            aborted_tokens=row.query_len,
+                                            reason=err.code.value,
+                                        )
                         if plan_record is not None:
                             plan_record["rolled_back"] = True
                             plan_record["rollback_reason"] = err.code.value
@@ -4176,15 +4570,25 @@ class Engine:
                                 "reason": err.code.value,
                             },
                         )
+                        self._snapshot_version += 1
+                        if self._r1_observer is not None:
+                            if self._r1_observer._current_step_batch is None and activated_requests_r1:
+                                self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
+                            self._r1_observer.on_plan_rolled_back(plan.step_id)
                         for rt in newly_acquired_prefill:
                             self._active_batch.pop(rt.request.request_id, None)
-                            self._release_batched_slot(rt)
                             rt.outcome = "FAILED"
                             rt.error_code = err.code.value
                             self._decided_batched(rt)
+                            if self._r1_observer is not None:
+                                self._r1_observer.begin_terminal_release(rt, "active")
+                                self._r1_observer.on_terminal_decided(rt)
+                            self._release_batched_slot(rt)
                             self._finalize_batched_runtime(rt)
-                        self._snapshot_version += 1
+                        old_step_exc = self._step_id
                         self._step_id += 1
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_step_committed(old_step_exc)
                         self._refresh_admission_watermarks()
                         continue
 
@@ -4202,11 +4606,11 @@ class Engine:
                     )
                     if stale:
                         if decode_prepared is not None:
-                            self._batched_executor.rollback_prepared(decode_prepared)
+                            self._rollback_prepared_r1(decode_prepared)
                         if prefill_prepared is not None:
-                            self._batched_executor.rollback_prepared(prefill_prepared)
+                            self._rollback_prepared_r1(prefill_prepared)
                         if mixed_prepared is not None:
-                            self._batched_executor.rollback_prepared(mixed_prepared)
+                            self._rollback_prepared_r1(mixed_prepared)
                         if chunks_planned_emitted:
                             for row in plan.mixed_rows:
                                 if row.row_type in {"prefill", "recompute"}:
@@ -4228,29 +4632,55 @@ class Engine:
                                             "plan_digest": plan.plan_digest,
                                         },
                                     )
+                                    if self._r1_observer is not None:
+                                        self._r1_observer.on_chunk_aborted(
+                                            request_id=row.request_id,
+                                            row_type=row.row_type,
+                                            start_token=row.start_token,
+                                            end_token=row.end_token,
+                                            aborted_tokens=row.query_len,
+                                            reason="STALE_SNAPSHOT_OR_CANCELLED",
+                                        )
                         if plan_record is not None:
                             plan_record["rolled_back"] = True
                             plan_record["rollback_reason"] = "STALE_SNAPSHOT_OR_CANCELLED"
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_plan_rolled_back(plan.step_id)
+                        waiting_stale: list[str] = []
+                        recomputing_stale: list[str] = []
                         for rt in newly_acquired_prefill:
                             rid = rt.request.request_id
                             self._active_batch.pop(rid, None)
-                            self._release_batched_slot(rt)
-                            rt.kv_valid_tokens = 0
-                            rt.committed_context_tokens = 0
-                            rt.active_matched_prefix_tokens = 0
-                            rt.active_reusable_prefix_tokens = 0
-                            rt.active_forced_recompute_tokens = 0
-                            rt.active_locally_computed_tokens = 0
-                            rt.lookup_invalidation_seq += 1
                             if rt.outcome is not None:
+                                if self._r1_observer is not None:
+                                    self._r1_observer.begin_terminal_release(rt, "active")
+                                self._release_batched_slot(rt)
+                                rt.kv_valid_tokens = 0
+                                rt.committed_context_tokens = 0
+                                rt.active_matched_prefix_tokens = 0
+                                rt.active_reusable_prefix_tokens = 0
+                                rt.active_forced_recompute_tokens = 0
+                                rt.active_locally_computed_tokens = 0
+                                rt.lookup_invalidation_seq += 1
                                 self._finalize_batched_runtime(rt)
-                            elif rid in newly_recomputing_ids:
-                                rt.phase = "PREEMPTED"
-                                rt.is_recomputing = False
-                                self._preempted[rid] = rt
                             else:
-                                rt.phase = "WAITING"
-                                self._waiting[rid] = rt
+                                self._release_batched_slot(rt, emit_r1=False)
+                                rt.kv_valid_tokens = 0
+                                rt.committed_context_tokens = 0
+                                rt.active_matched_prefix_tokens = 0
+                                rt.active_reusable_prefix_tokens = 0
+                                rt.active_forced_recompute_tokens = 0
+                                rt.active_locally_computed_tokens = 0
+                                rt.lookup_invalidation_seq += 1
+                                if rid in newly_recomputing_ids:
+                                    rt.phase = "PREEMPTED"
+                                    rt.is_recomputing = False
+                                    self._preempted[rid] = rt
+                                    recomputing_stale.append(rid)
+                                else:
+                                    rt.phase = "WAITING"
+                                    self._waiting[rid] = rt
+                                    waiting_stale.append(rid)
                         if newly_acquired_prefill:
                             self._waiting = dict(
                                 sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
@@ -4266,7 +4696,16 @@ class Engine:
                                 "reason": "STALE_SNAPSHOT_OR_CANCELLED",
                             },
                         )
+                        old_step_stale = self._step_id
+                        if self._r1_observer is not None:
+                            if waiting_stale or recomputing_stale:
+                                self._r1_observer.on_stale_plan_rollback_requeued(
+                                    waiting_ids=waiting_stale,
+                                    recomputing_ids=recomputing_stale,
+                                )
                         self._step_id += 1
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_step_committed(old_step_stale)
                         self._refresh_admission_watermarks()
                         continue
 
@@ -4289,8 +4728,11 @@ class Engine:
                 with self._state_lock:
                     if self._prefix_index_mode == "radix":
                         self._emit_kv_snapshot(step_id=self._step_id)
+                    old_step_done = self._step_id
                     self._step_id += 1
                     self._snapshot_version += 1
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_step_committed(old_step_done)
                     self._refresh_admission_watermarks()
                     self._emit_batched_event(
                         BK.QUEUE_COUNTER,
@@ -4305,22 +4747,36 @@ class Engine:
                 with self._state_lock:
                     self._unhealthy = True
                     err_msg = f"scheduler loop failed: {exc}"
+                    pending_rts = (
+                        [rt for rt, _ in self._r1_observer._pending_terminal_rts.values()]
+                        if self._r1_observer is not None
+                        else []
+                    )
+                    if self._r1_observer is not None:
+                        self._r1_observer._pending_terminal_rts.clear()
+                    to_fail: list[_BatchedRequestRuntime] = []
                     for bucket in (self._waiting, self._preempted, self._active_batch):
                         for req_id, rt in list(bucket.items()):
                             bucket.pop(req_id, None)
-                            if rt.outcome is None:
-                                rt.outcome = "FAILED"
-                                rt.error_code = ErrorCode.ENGINE_UNHEALTHY.value
-                                if rt.accepted_ns:
-                                    try:
-                                        self._decided_batched(rt)
-                                    except Exception:
-                                        pass
-                            if all(item is not rt for item in self._quarantine_batch):
-                                self._quarantine_batch.append(rt)
-                            self._terminals[req_id] = (rt.outcome or "FAILED", False, rt.cancellation_id)
-                            rt.push_error(IllmError(ErrorCode.ENGINE_UNHEALTHY, err_msg))
-                            rt.done_event.set()
+                            to_fail.append(rt)
+                    for rt in pending_rts:
+                        if all(item is not rt for item in to_fail):
+                            to_fail.append(rt)
+                    for rt in to_fail:
+                        req_id = rt.request.request_id
+                        if rt.outcome is None:
+                            rt.outcome = "FAILED"
+                            rt.error_code = ErrorCode.ENGINE_UNHEALTHY.value
+                            if rt.accepted_ns:
+                                try:
+                                    self._decided_batched(rt)
+                                except Exception:
+                                    pass
+                        if all(item is not rt for item in self._quarantine_batch):
+                            self._quarantine_batch.append(rt)
+                        self._terminals[req_id] = (rt.outcome or "FAILED", False, rt.cancellation_id)
+                        rt.push_error(IllmError(ErrorCode.ENGINE_UNHEALTHY, err_msg))
+                        rt.done_event.set()
                     self._wakeup_cond.notify_all()
                 break
 
@@ -4339,13 +4795,13 @@ class Engine:
         # Check stale cancel before launching second group (e.g. prefill after decode).
         with self._state_lock:
             if self._unhealthy:
-                self._batched_executor.rollback_prepared(group)
+                self._rollback_prepared_r1(group)
                 return
             if group.kind in {"full_prefill", "mixed"} and any(
                 rid not in self._active_batch or self._active_batch[rid].outcome is not None
                 for rid in group.request_ids
             ):
-                self._batched_executor.rollback_prepared(group)
+                self._rollback_prepared_r1(group)
                 if group.kind == "mixed":
                     for c_spec in chunk_specs:
                         if c_spec.row_type in {"prefill", "recompute"}:
@@ -4367,32 +4823,63 @@ class Engine:
                                     "plan_digest": plan_digest,
                                 },
                             )
+                            if self._r1_observer is not None:
+                                self._r1_observer.on_chunk_aborted(
+                                    request_id=c_spec.request_id,
+                                    row_type=c_spec.row_type,
+                                    start_token=c_spec.start_token,
+                                    end_token=c_spec.end_token,
+                                    aborted_tokens=c_spec.query_len,
+                                    reason="CANCELLED_BEFORE_LAUNCH",
+                                )
                 if plan_record is not None:
                     plan_record["rolled_back"] = True
                     plan_record["rollback_reason"] = "CANCELLED_BEFORE_PREFILL_LAUNCH"
+                if self._r1_observer is not None:
+                    self._r1_observer.on_plan_rolled_back(self._step_id)
+                waiting_prelaunch: list[str] = []
+                recomputing_prelaunch: list[str] = []
                 for rt in newly_acquired_prefill:
                     rid = rt.request.request_id
                     if rid in group.request_ids:
                         self._active_batch.pop(rid, None)
-                        self._release_batched_slot(rt)
-                        rt.kv_valid_tokens = 0
-                        rt.committed_context_tokens = 0
-                        rt.active_matched_prefix_tokens = 0
-                        rt.active_reusable_prefix_tokens = 0
-                        rt.active_forced_recompute_tokens = 0
-                        rt.active_locally_computed_tokens = 0
-                        rt.lookup_invalidation_seq += 1
                         if rt.outcome is not None:
+                            if self._r1_observer is not None:
+                                self._r1_observer.begin_terminal_release(rt, "active")
+                            self._release_batched_slot(rt)
+                            rt.kv_valid_tokens = 0
+                            rt.committed_context_tokens = 0
+                            rt.active_matched_prefix_tokens = 0
+                            rt.active_reusable_prefix_tokens = 0
+                            rt.active_forced_recompute_tokens = 0
+                            rt.active_locally_computed_tokens = 0
+                            rt.lookup_invalidation_seq += 1
                             self._finalize_batched_runtime(rt)
-                        elif rid in recomputing_ids:
-                            rt.phase = "PREEMPTED"
-                            rt.is_recomputing = False
-                            self._preempted[rid] = rt
                         else:
-                            rt.phase = "WAITING"
-                            self._waiting[rid] = rt
+                            self._release_batched_slot(rt, emit_r1=False)
+                            rt.kv_valid_tokens = 0
+                            rt.committed_context_tokens = 0
+                            rt.active_matched_prefix_tokens = 0
+                            rt.active_reusable_prefix_tokens = 0
+                            rt.active_forced_recompute_tokens = 0
+                            rt.active_locally_computed_tokens = 0
+                            rt.lookup_invalidation_seq += 1
+                            if rid in recomputing_ids:
+                                rt.phase = "PREEMPTED"
+                                rt.is_recomputing = False
+                                self._preempted[rid] = rt
+                                recomputing_prelaunch.append(rid)
+                            else:
+                                rt.phase = "WAITING"
+                                self._waiting[rid] = rt
+                                waiting_prelaunch.append(rid)
                 self._waiting = dict(sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
                 self._preempted = dict(sorted(self._preempted.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
+                if self._r1_observer is not None and (waiting_prelaunch or recomputing_prelaunch):
+                    self._r1_observer.on_stale_plan_rollback_requeued(
+                        waiting_ids=waiting_prelaunch,
+                        recomputing_ids=recomputing_prelaunch,
+                    )
                 self._emit_batched_event(
                     BK.SCHEDULER_PLAN_ROLLED_BACK,
                     {
@@ -4489,6 +4976,8 @@ class Engine:
                     self._paged_store.begin_inflight_access(
                         inflight_cached_tuple, inflight_read_ticket_id, "read"
                     )
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_inflight_started(inflight_read_ticket_id, "read", inflight_cached_tuple)
                     tx_id = self._next_tx_id("tx-inf")
                     cur_ver = self._prefix_index.index_version
                     for ext_id, ext_hs in inflight_cached_records:
@@ -4515,6 +5004,8 @@ class Engine:
                     self._paged_store.begin_inflight_access(
                         inflight_private_tuple, inflight_rw_ticket_id, "read_write"
                     )
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_inflight_started(inflight_rw_ticket_id, "read_write", inflight_private_tuple)
 
         def _finish_inflight(fence: CompletionFence) -> None:
             if self._prefix_index_mode != "radix" or self._paged_store is None:
@@ -4528,6 +5019,8 @@ class Engine:
                 )
                 if still_alloc_priv:
                     self._paged_store.finish_inflight_access(still_alloc_priv, inflight_rw_ticket_id, fence)
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_inflight_finished(inflight_rw_ticket_id, still_alloc_priv)
             if inflight_cached_tuple:
                 still_alloc_cached = tuple(
                     h
@@ -4537,6 +5030,8 @@ class Engine:
                 )
                 if still_alloc_cached:
                     self._paged_store.finish_inflight_access(still_alloc_cached, inflight_read_ticket_id, fence)
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_inflight_finished(inflight_read_ticket_id, still_alloc_cached)
                     tx_id = self._next_tx_id("tx-inf-done")
                     cur_ver = self._prefix_index.index_version
                     for ext_id, ext_hs in inflight_cached_records:
@@ -4590,7 +5085,7 @@ class Engine:
                 # Known execution failure with completed cleanup fence: fail affected requests cleanly.
                 _finish_inflight(group.fence if group.fence is not None and group.fence.is_complete() is True else ImmediateFence())
                 leases_snapshot = group.leases
-                self._batched_executor.finish_group(group)
+                self._finish_group_r1(group)
                 for row_idx, rid in enumerate(group.request_ids):
                     rt_failed = self._active_batch.pop(rid, None)
                     if rt_failed is None:
@@ -4616,10 +5111,23 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_chunk_aborted(
+                                request_id=rid,
+                                row_type=spec.row_type,
+                                start_token=spec.start_token,
+                                end_token=spec.end_token,
+                                aborted_tokens=spec.query_len,
+                                reason=err.code.value,
+                            )
                     if rt_failed.outcome is None:
                         rt_failed.outcome = "FAILED"
                         rt_failed.error_code = err.code.value
                         self._decided_batched(rt_failed)
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_terminal_decided(rt_failed)
+                    if self._r1_observer is not None:
+                        self._r1_observer.begin_terminal_release(rt_failed, "active")
                     self._release_batched_slot(rt_failed)
                     self._finalize_batched_runtime(rt_failed)
             return
@@ -4641,7 +5149,7 @@ class Engine:
                 )
 
                 if rt.outcome is not None:
-                    self._batched_executor.abort_row(group, row_idx)
+                    self._abort_row_r1(group, row_idx)
                     self._abort_open_write(rt, group.leases[row_idx])
                     if spec is not None and spec.row_type in {"prefill", "recompute"}:
                         self._emit_batched_event(
@@ -4660,6 +5168,15 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_chunk_aborted(
+                                request_id=rid,
+                                row_type=spec.row_type,
+                                start_token=spec.start_token,
+                                end_token=spec.end_token,
+                                aborted_tokens=spec.query_len,
+                                reason=rt.outcome,
+                            )
                     if self._paged_store is not None and rt.paged_registered:
                         table = self._paged_store.table_for(rid)
                         if self._paged_store.has_unresolved_fences(table):
@@ -4667,12 +5184,14 @@ class Engine:
                             self._wakeup_cond.notify_all()
                             continue
                     self._active_batch.pop(rid, None)
+                    if self._r1_observer is not None:
+                        self._r1_observer.begin_terminal_release(rt, "active")
                     self._release_batched_slot(rt)
                     self._finalize_batched_runtime(rt)
                     continue
 
                 if rt.phase == "PREEMPT_PENDING":
-                    self._batched_executor.abort_row(group, row_idx)
+                    self._abort_row_r1(group, row_idx)
                     self._abort_open_write(rt, group.leases[row_idx])
                     if spec is not None and spec.row_type in {"prefill", "recompute"}:
                         self._emit_batched_event(
@@ -4691,6 +5210,15 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_chunk_aborted(
+                                request_id=rid,
+                                row_type=spec.row_type,
+                                start_token=spec.start_token,
+                                end_token=spec.end_token,
+                                aborted_tokens=spec.query_len,
+                                reason="PREEMPT_PENDING",
+                            )
                     self._complete_pending_preemption(rt)
                     continue
 
@@ -4699,6 +5227,8 @@ class Engine:
                 # Intermediate prefill or recompute chunk: commit KV + cursor only, never sample or emit output.
                 if spec is not None and spec.row_type in {"prefill", "recompute"} and not spec.is_final_chunk:
                     rt.kv_valid_tokens = self._batched_executor.commit_row(group, row_idx)
+                    if self._r1_observer is not None and self._paged_store is not None:
+                        self._r1_observer.on_commit_write_nonstructural(rid)
                     prev_cursor = rt.committed_context_tokens
                     rt.committed_context_tokens = spec.end_token
                     rt.waiting_steps = 0
@@ -4740,6 +5270,15 @@ class Engine:
                             "plan_digest": plan_digest,
                         },
                     )
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_chunk_committed(
+                            rt,
+                            row_type=spec.row_type,
+                            start_token=spec.start_token,
+                            end_token=spec.end_token,
+                            committed_tokens=spec.query_len,
+                            is_final_chunk=False,
+                        )
                     self._schedule_request_summaries[rid].update(
                         {
                             "committed_context_tokens": rt.committed_context_tokens,
@@ -4754,6 +5293,8 @@ class Engine:
 
                 if rt.is_recomputing:
                     rt.kv_valid_tokens = self._batched_executor.commit_row(group, row_idx)
+                    if self._r1_observer is not None and self._paged_store is not None:
+                        self._r1_observer.on_commit_write_nonstructural(rid)
                     prev_cursor = rt.committed_context_tokens
                     rt.waiting_steps = 0
                     if spec is not None:
@@ -4795,6 +5336,15 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_chunk_committed(
+                                rt,
+                                row_type=spec.row_type,
+                                start_token=spec.start_token,
+                                end_token=spec.end_token,
+                                committed_tokens=spec.query_len,
+                                is_final_chunk=True,
+                            )
                     self._schedule_request_summaries[rid].update(
                         {
                             "committed_context_tokens": rt.committed_context_tokens,
@@ -4825,6 +5375,8 @@ class Engine:
                     )
                     rt.resume_cursor = cursor
                     self._phase_batched(rt, "DECODING")
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_resumed(rt, logits_digest)
                     fresh_handles = (
                         [h.to_dict() for h in self._paged_store.table_for(rid).pages]
                         if self._paged_store is not None
@@ -4856,7 +5408,7 @@ class Engine:
                     commit_sample(rt.sampling, proposal, spec=rt.request.sampling, logits=row_logits)
                 except Exception as exc:
                     err = _error(exc)
-                    self._batched_executor.abort_row(group, row_idx)
+                    self._abort_row_r1(group, row_idx)
                     self._abort_open_write(rt, group.leases[row_idx])
                     if spec is not None and spec.row_type in {"prefill", "recompute"}:
                         self._emit_batched_event(
@@ -4875,15 +5427,30 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_chunk_aborted(
+                                request_id=rid,
+                                row_type=spec.row_type,
+                                start_token=spec.start_token,
+                                end_token=spec.end_token,
+                                aborted_tokens=spec.query_len,
+                                reason=err.code.value,
+                            )
                     rt.outcome = "FAILED"
                     rt.error_code = err.code.value
                     self._decided_batched(rt)
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_terminal_decided(rt)
+                        self._r1_observer.begin_terminal_release(rt, "active")
                     self._active_batch.pop(rid, None)
                     self._release_batched_slot(rt)
                     self._finalize_batched_runtime(rt)
                     continue
 
                 rt.kv_valid_tokens = self._batched_executor.commit_row(group, row_idx)
+                if self._r1_observer is not None and self._paged_store is not None:
+                    self._r1_observer.on_commit_write_nonstructural(rid)
+                full_prefill_override: int | None = None
                 if spec is not None and spec.row_type == "prefill":
                     prev_cursor = rt.committed_context_tokens
                     rt.committed_context_tokens = spec.end_token
@@ -4907,8 +5474,17 @@ class Engine:
                             "plan_digest": plan_digest,
                         },
                     )
+                    if self._r1_observer is not None:
+                        self._r1_observer.on_chunk_committed(
+                            rt,
+                            row_type=spec.row_type,
+                            start_token=spec.start_token,
+                            end_token=spec.end_token,
+                            committed_tokens=spec.query_len,
+                            is_final_chunk=True,
+                        )
                 elif spec is None and len(rt.output) == 0:
-                    rt.committed_context_tokens = len(rt.input_ids)
+                    full_prefill_override = len(rt.input_ids)
                 if rt.open_write is not None:
                     write = rt.open_write
                     self._emit_batched_for_request(
@@ -4924,20 +5500,26 @@ class Engine:
                         },
                     )
                     rt.open_write = None
-                if (spec is not None and spec.row_type == "prefill") or (
-                    spec is None and group.kind == "full_prefill"
-                ):
-                    self._maybe_publish_prefix_pages(rt)
+                if spec is not None and spec.row_type == "prefill":
+                    self._maybe_publish_prefix_pages(rt, committed_tokens_override=full_prefill_override)
                     rt.active_matched_prefix_tokens = 0
                     rt.active_reusable_prefix_tokens = 0
                     rt.active_forced_recompute_tokens = 0
                     rt.active_locally_computed_tokens = 0
+                if full_prefill_override is not None:
+                    rt.committed_context_tokens = full_prefill_override
 
                 self._emit_token_from_logits(
                     rt,
                     row_logits,
                     query_tokens_count=group.query_lengths[row_idx],
                 )
+                if spec is None and group.kind == "full_prefill":
+                    self._maybe_publish_prefix_pages(rt, committed_tokens_override=full_prefill_override)
+                    rt.active_matched_prefix_tokens = 0
+                    rt.active_reusable_prefix_tokens = 0
+                    rt.active_forced_recompute_tokens = 0
+                    rt.active_locally_computed_tokens = 0
 
             self._batched_executor.finish_group(group)
 
@@ -4967,6 +5549,7 @@ class Engine:
 
             if (self._waiting or self._preempted or self._active_batch) and not self._unhealthy:
                 # Logically terminate stragglers; scheduler loop still waits for CompletionFence before slot release.
+                self._snapshot_version += 1
                 for rt in (*self._waiting.values(), *self._preempted.values(), *self._active_batch.values()):
                     if rt.outcome is None:
                         rt.outcome = "CANCELLED"
@@ -4976,7 +5559,8 @@ class Engine:
                         )
                         self._phase_batched(rt, "CANCEL_PENDING")
                         self._decided_batched(rt)
-                self._snapshot_version += 1
+                        if self._r1_observer is not None:
+                            self._r1_observer.on_request_cancel_requested(rt.request.request_id, rt.cancellation_id)
             self._stop_scheduler = True
             self._wakeup_cond.notify_all()
 
@@ -5002,6 +5586,8 @@ class Engine:
                     self.drain_prefix_cache(wait=False)
                 except Exception:
                     clean_pool = False
+            if self._r1_observer is not None:
+                self._r1_observer.finalize()
             if scheduler_stopped and self._batched_executor is not None and not self._unhealthy and not self._quarantine_batch:
                 try:
                     self._batched_executor.close()

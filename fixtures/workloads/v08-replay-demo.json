@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "workload_id": "v08-replay-demo-v1",
+  "description": "V0.8 R1 observability & control-plane replay demonstration workload: chunked prefill, shared-prefix radix reuse/eviction, and KV preemption/recompute on paged KV.",
+  "default_model": "fixture:tiny-decoder",
+  "engine": {
+    "kv_mode": "paged",
+    "batching_mode": "continuous_sync",
+    "max_active_sequences": 4,
+    "max_queued_requests": 16,
+    "max_queued_tokens": 1024,
+    "max_step_tokens": 16,
+    "max_prefill_tokens_per_step": 8,
+    "page_size_tokens": 4,
+    "max_kv_pages": 7,
+    "prefill_mode": "chunked",
+    "chunk_size_tokens": 4,
+    "preemption_mode": "recompute",
+    "decode_protection": true,
+    "aging_threshold_steps": 4,
+    "prefix_index_mode": "radix",
+    "prefix_cache_eviction": "lru_leaf_v1",
+    "prefix_cache_max_pages": 7,
+    "prefix_tiebreak": "prefix_tiebreak_v1"
+  },
+  "requests": [
+    {
+      "request_id": "req-seed-a",
+      "prefix_namespace": "tenant-a",
+      "input_token_ids": [1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+      "max_new_tokens": 2,
+      "arrival_delay_ms": 0,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 7
+      }
+    },
+    {
+      "request_id": "req-pressure-c",
+      "prefix_namespace": "tenant-b",
+      "input_token_ids": [1, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+      "max_new_tokens": 4,
+      "arrival_delay_ms": 5,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 13
+      }
+    },
+    {
+      "request_id": "req-pressure-d",
+      "prefix_namespace": "tenant-b",
+      "input_token_ids": [1, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51],
+      "max_new_tokens": 4,
+      "arrival_delay_ms": 5,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 17
+      }
+    },
+    {
+      "request_id": "req-branch-b",
+      "prefix_namespace": "tenant-a",
+      "input_token_ids": [1, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24],
+      "max_new_tokens": 3,
+      "arrival_delay_ms": 180,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 11
+      }
+    },
+    {
+      "request_id": "req-reuse-e",
+      "prefix_namespace": "tenant-a",
+      "input_token_ids": [1, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24],
+      "max_new_tokens": 2,
+      "arrival_delay_ms": 260,
+      "sampling": {
+        "mode": "greedy",
+        "actual_seed": 19
+      }
+    }
+  ]
+}
