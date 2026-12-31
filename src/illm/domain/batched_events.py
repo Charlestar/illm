@@ -32,8 +32,11 @@ __all__ = [
     "BatchedEventKind",
     "EVENT_CATALOG_V03",
     "EVENT_ENVELOPE_VERSION_V03",
+    "FOUR_FIELD_OWNERSHIP_KEYS",
     "REQUIRED_PAYLOAD_FIELDS_V03",
+    "validate_four_field_ownership_mapping",
     "validate_no_forbidden_v06_keys",
+    "validate_no_forbidden_v07_keys",
 ]
 
 
@@ -70,6 +73,16 @@ class BatchedEventKind(IntEnum):
 
     KV_SLOT_ACQUIRED = 3300
     KV_SLOT_RELEASED = 3301
+    KV_PREFIX_LOOKUP = 3310
+    KV_REQUEST_LEASE_ACQUIRED = 3311
+    KV_REQUEST_LEASE_RELEASED = 3312
+    KV_INFLIGHT_ACCESS_STARTED = 3313
+    KV_INFLIGHT_ACCESS_FINISHED = 3314
+    KV_PREFIX_INSERTED = 3315
+    KV_INDEX_ENTRY_REMOVED = 3316
+    KV_CACHE_OWNER_CLEARED = 3317
+    KV_PAGE_EVICTED = 3318
+    KV_SNAPSHOT = 3319
 
     QUEUE_COUNTER = 3400
 
@@ -110,6 +123,16 @@ _WIRE_NAMES: dict[BatchedEventKind, str] = {
     BatchedEventKind.ATTENTION_PLAN_V2_BUILT: "attention.plan_v2_built",
     BatchedEventKind.KV_SLOT_ACQUIRED: "kv.slot_acquired",
     BatchedEventKind.KV_SLOT_RELEASED: "kv.slot_released",
+    BatchedEventKind.KV_PREFIX_LOOKUP: "kv.prefix_lookup",
+    BatchedEventKind.KV_REQUEST_LEASE_ACQUIRED: "kv.request_lease_acquired",
+    BatchedEventKind.KV_REQUEST_LEASE_RELEASED: "kv.request_lease_released",
+    BatchedEventKind.KV_INFLIGHT_ACCESS_STARTED: "kv.inflight_access_started",
+    BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED: "kv.inflight_access_finished",
+    BatchedEventKind.KV_PREFIX_INSERTED: "kv.prefix_inserted",
+    BatchedEventKind.KV_INDEX_ENTRY_REMOVED: "kv.index_entry_removed",
+    BatchedEventKind.KV_CACHE_OWNER_CLEARED: "kv.cache_owner_cleared",
+    BatchedEventKind.KV_PAGE_EVICTED: "kv.page_evicted",
+    BatchedEventKind.KV_SNAPSHOT: "kv.snapshot",
     BatchedEventKind.QUEUE_COUNTER: "queue.counter",
 }
 
@@ -135,6 +158,16 @@ _REPLAY_CRITICAL_KINDS = frozenset({
     BatchedEventKind.ATTENTION_PLAN_V2_BUILT,
     BatchedEventKind.KV_SLOT_ACQUIRED,
     BatchedEventKind.KV_SLOT_RELEASED,
+    BatchedEventKind.KV_PREFIX_LOOKUP,
+    BatchedEventKind.KV_REQUEST_LEASE_ACQUIRED,
+    BatchedEventKind.KV_REQUEST_LEASE_RELEASED,
+    BatchedEventKind.KV_INFLIGHT_ACCESS_STARTED,
+    BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED,
+    BatchedEventKind.KV_PREFIX_INSERTED,
+    BatchedEventKind.KV_INDEX_ENTRY_REMOVED,
+    BatchedEventKind.KV_CACHE_OWNER_CLEARED,
+    BatchedEventKind.KV_PAGE_EVICTED,
+    BatchedEventKind.KV_SNAPSHOT,
 })
 
 REQUIRED_PAYLOAD_FIELDS_V03: dict[BatchedEventKind, frozenset[str]] = {
@@ -199,6 +232,120 @@ REQUIRED_PAYLOAD_FIELDS_V03: dict[BatchedEventKind, frozenset[str]] = {
     }),
     BatchedEventKind.KV_SLOT_ACQUIRED: frozenset({"request_id", "slot_id", "capacity_tokens", "allocated_bytes"}),
     BatchedEventKind.KV_SLOT_RELEASED: frozenset({"request_id", "slot_id", "released_bytes", "fence_completed"}),
+    BatchedEventKind.KV_PREFIX_LOOKUP: frozenset({
+        "request_id",
+        "matched_prefix_tokens",
+        "reused_prefix_tokens",
+        "forced_recompute_tokens",
+        "locally_computed_prompt_tokens",
+        "prefix_key_digest",
+        "index_version",
+        "opaque_namespace",
+        "opaque_path_ids",
+        "extent_ids",
+        "duration_ns",
+    }),
+    BatchedEventKind.KV_REQUEST_LEASE_ACQUIRED: frozenset({
+        "transaction_id",
+        "request_id",
+        "request_lease_id",
+        "extent_id",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_REQUEST_LEASE_RELEASED: frozenset({
+        "transaction_id",
+        "request_id",
+        "request_lease_id",
+        "extent_id",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_INFLIGHT_ACCESS_STARTED: frozenset({
+        "transaction_id",
+        "ticket_id",
+        "access_kind",
+        "extent_id",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED: frozenset({
+        "transaction_id",
+        "ticket_id",
+        "access_kind",
+        "extent_id",
+        "fence_completed",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_PREFIX_INSERTED: frozenset({
+        "transaction_id",
+        "extent_id",
+        "opaque_path_id",
+        "prefix_key_digest",
+        "opaque_namespace",
+        "page_count",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_INDEX_ENTRY_REMOVED: frozenset({
+        "transaction_id",
+        "extent_id",
+        "opaque_path_id",
+        "eviction_reason",
+        "lru_seq",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_CACHE_OWNER_CLEARED: frozenset({
+        "transaction_id",
+        "extent_id",
+        "previous_cache_owner",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_PAGE_EVICTED: frozenset({
+        "transaction_id",
+        "extent_id",
+        "old_epochs",
+        "new_epochs",
+        "fence_completed",
+        "expected_index_version",
+        "actual_index_version",
+        "handles",
+        "ownership_before",
+        "ownership_after",
+    }),
+    BatchedEventKind.KV_SNAPSHOT: frozenset({
+        "step_id",
+        "index_version",
+        "free_pages",
+        "allocated_pages",
+        "pending_free_pages",
+        "cached_pages",
+        "extents",
+    }),
     BatchedEventKind.QUEUE_COUNTER: frozenset({"queued_requests", "queued_tokens", "active_requests"}),
 }
 
@@ -234,6 +381,45 @@ _FORBIDDEN_V06_KEYS = frozenset({
 })
 
 
+_FORBIDDEN_V07_KEYS = frozenset({
+    "token_ids",
+    "input_token_ids",
+    "prompt_tokens_list",
+    "raw_tokens",
+    "refcount",
+    "cache_refcount",
+    "kv_tensors",
+    "k_tensor",
+    "v_tensor",
+    "key_tensor",
+    "value_tensor",
+    "key_cache",
+    "value_cache",
+    "k_cache",
+    "v_cache",
+    "kv_data",
+    "hidden_states",
+})
+
+FOUR_FIELD_OWNERSHIP_KEYS = frozenset({
+    "request_lease_count",
+    "inflight_reader_writer_count",
+    "cache_indexed",
+    "cache_owner",
+})
+
+_V07_OWNERSHIP_EVENT_KINDS = frozenset({
+    BatchedEventKind.KV_REQUEST_LEASE_ACQUIRED,
+    BatchedEventKind.KV_REQUEST_LEASE_RELEASED,
+    BatchedEventKind.KV_INFLIGHT_ACCESS_STARTED,
+    BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED,
+    BatchedEventKind.KV_PREFIX_INSERTED,
+    BatchedEventKind.KV_INDEX_ENTRY_REMOVED,
+    BatchedEventKind.KV_CACHE_OWNER_CLEARED,
+    BatchedEventKind.KV_PAGE_EVICTED,
+})
+
+
 def validate_no_forbidden_v06_keys(value: Any, *, path: str = "payload") -> None:
     """Reject any K/V tensor or prefix/cache/eviction metadata in V0.6 (prefix_capability_absent)."""
     if isinstance(value, Mapping):
@@ -251,6 +437,67 @@ def validate_no_forbidden_v06_keys(value: Any, *, path: str = "payload") -> None
             validate_no_forbidden_v06_keys(item, path=f"{path}[{index}]")
 
 
+def validate_no_forbidden_v07_keys(value: Any, *, path: str = "payload") -> None:
+    """Reject raw token lists, generic refcount aliases, and K/V tensor keys in V0.7 metadata."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str.lower() in _FORBIDDEN_V07_KEYS:
+                raise IllmError(
+                    ErrorCode.CAPTURE_CORRUPT,
+                    "V0.7 metadata forbids raw token lists, generic refcounts, and K/V tensor fields",
+                    {"field": f"{path}.{key_str}"},
+                )
+            validate_no_forbidden_v07_keys(item, path=f"{path}.{key_str}")
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            validate_no_forbidden_v07_keys(item, path=f"{path}[{index}]")
+
+
+def validate_four_field_ownership_mapping(value: Any, *, path: str = "ownership") -> dict[str, Any]:
+    """Validate canonical four-field CacheOwnershipV1 metadata."""
+    if not isinstance(value, Mapping):
+        raise IllmError(
+            ErrorCode.CAPTURE_CORRUPT,
+            "ownership metadata must be an object",
+            {"field": path},
+        )
+    if "refcount" in value or "cache_refcount" in value:
+        raise IllmError(
+            ErrorCode.CAPTURE_CORRUPT,
+            "generic refcount/cache_refcount is forbidden in four-field ownership",
+            {"field": path},
+        )
+    if set(value) != FOUR_FIELD_OWNERSHIP_KEYS:
+        raise IllmError(
+            ErrorCode.CAPTURE_CORRUPT,
+            "ownership metadata must contain exact four canonical fields",
+            {"field": path, "keys": sorted(str(k) for k in value)},
+        )
+    leases = value["request_lease_count"]
+    inflight = value["inflight_reader_writer_count"]
+    indexed = value["cache_indexed"]
+    owner = value["cache_owner"]
+    if type(leases) is not int or leases < 0:
+        raise IllmError(ErrorCode.CAPTURE_CORRUPT, "request_lease_count must be a nonnegative integer", {"field": path})
+    if type(inflight) is not int or inflight < 0:
+        raise IllmError(
+            ErrorCode.CAPTURE_CORRUPT,
+            "inflight_reader_writer_count must be a nonnegative integer",
+            {"field": path},
+        )
+    if type(indexed) is not bool:
+        raise IllmError(ErrorCode.CAPTURE_CORRUPT, "cache_indexed must be a bool", {"field": path})
+    if owner is not None and (not isinstance(owner, str) or not owner):
+        raise IllmError(ErrorCode.CAPTURE_CORRUPT, "cache_owner must be None or nonempty string", {"field": path})
+    return {
+        "request_lease_count": leases,
+        "inflight_reader_writer_count": inflight,
+        "cache_indexed": indexed,
+        "cache_owner": owner,
+    }
+
+
 def _freeze(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
@@ -261,7 +508,10 @@ def _freeze(value: Any) -> Any:
 
 def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dict[str, Any]:
     result = validate_metadata(payload, name="payload")
-    validate_no_forbidden_v06_keys(result, path="payload")
+    if 3310 <= int(kind) <= 3399:
+        validate_no_forbidden_v07_keys(result, path="payload")
+    else:
+        validate_no_forbidden_v06_keys(result, path="payload")
     missing = REQUIRED_PAYLOAD_FIELDS_V03[kind] - set(result)
     if missing:
         raise IllmError(
@@ -321,6 +571,97 @@ def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dic
             raise IllmError(ErrorCode.CAPTURE_CORRUPT, "ATTENTION_PLAN_V2_BUILT token counts are invalid")
         if not isinstance(indptr, list) or len(indptr) != num_rows + 1 or indptr[-1] != total_valid:
             raise IllmError(ErrorCode.CAPTURE_CORRUPT, "ATTENTION_PLAN_V2_BUILT query_indptr is invalid")
+    if kind is BatchedEventKind.KV_PREFIX_LOOKUP:
+        for str_key in ("request_id", "prefix_key_digest", "opaque_namespace"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.prefix_lookup {str_key} must be a nonempty string")
+        for int_key in (
+            "matched_prefix_tokens",
+            "reused_prefix_tokens",
+            "forced_recompute_tokens",
+            "locally_computed_prompt_tokens",
+            "index_version",
+            "duration_ns",
+        ):
+            if type(result[int_key]) is not int or result[int_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.prefix_lookup {int_key} must be nonnegative")
+        if result["reused_prefix_tokens"] > result["matched_prefix_tokens"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "reused_prefix_tokens cannot exceed matched_prefix_tokens")
+        for list_key in ("opaque_path_ids", "extent_ids"):
+            if not isinstance(result[list_key], list) or any(not isinstance(item, str) for item in result[list_key]):
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.prefix_lookup {list_key} must be a list of strings")
+    if kind in _V07_OWNERSHIP_EVENT_KINDS:
+        for str_key in ("transaction_id", "extent_id"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} {str_key} must be a nonempty string")
+        for ver_key in ("expected_index_version", "actual_index_version"):
+            if type(result[ver_key]) is not int or result[ver_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} {ver_key} must be nonnegative")
+        if not isinstance(result["handles"], list) or any(not isinstance(h, Mapping) for h in result["handles"]):
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} handles must be a list of handle objects")
+        validate_four_field_ownership_mapping(result["ownership_before"], path="payload.ownership_before")
+        validate_four_field_ownership_mapping(result["ownership_after"], path="payload.ownership_after")
+    if kind in {BatchedEventKind.KV_REQUEST_LEASE_ACQUIRED, BatchedEventKind.KV_REQUEST_LEASE_RELEASED}:
+        for str_key in ("request_id", "request_lease_id"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} {str_key} must be a nonempty string")
+    if kind in {BatchedEventKind.KV_INFLIGHT_ACCESS_STARTED, BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED}:
+        if not isinstance(result["ticket_id"], str) or not result["ticket_id"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} ticket_id must be a nonempty string")
+        if result["access_kind"] not in {"read", "write", "read_write"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} access_kind is invalid")
+        if kind is BatchedEventKind.KV_INFLIGHT_ACCESS_FINISHED and result["fence_completed"] is not True:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.inflight_access_finished requires a completed fence")
+    if kind is BatchedEventKind.KV_PREFIX_INSERTED:
+        for str_key in ("opaque_path_id", "prefix_key_digest", "opaque_namespace"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.prefix_inserted {str_key} must be a nonempty string")
+        if type(result["page_count"]) is not int or result["page_count"] < 1:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.prefix_inserted page_count must be positive")
+    if kind is BatchedEventKind.KV_INDEX_ENTRY_REMOVED:
+        for str_key in ("opaque_path_id", "eviction_reason"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.index_entry_removed {str_key} must be a nonempty string")
+        if type(result["lru_seq"]) is not int or result["lru_seq"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.index_entry_removed lru_seq must be nonnegative")
+    if kind is BatchedEventKind.KV_CACHE_OWNER_CLEARED:
+        if not isinstance(result["previous_cache_owner"], str) or not result["previous_cache_owner"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.cache_owner_cleared previous_cache_owner must be nonempty")
+    if kind is BatchedEventKind.KV_PAGE_EVICTED:
+        if result["fence_completed"] is not True:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.page_evicted requires fence_completed is True")
+        old_epochs = result["old_epochs"]
+        new_epochs = result["new_epochs"]
+        if (
+            not isinstance(old_epochs, list)
+            or not isinstance(new_epochs, list)
+            or not old_epochs
+            or len(old_epochs) != len(new_epochs)
+        ):
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.page_evicted old_epochs and new_epochs must be matching nonempty lists")
+        for idx, (old_ep, new_ep) in enumerate(zip(old_epochs, new_epochs)):
+            if type(old_ep) is not int or old_ep < 0 or type(new_ep) is not int or new_ep <= old_ep:
+                raise IllmError(
+                    ErrorCode.CAPTURE_CORRUPT,
+                    "kv.page_evicted requires new_epochs[i] > old_epochs[i]",
+                    {"index": idx, "old_epoch": old_ep, "new_epoch": new_ep},
+                )
+    if kind is BatchedEventKind.KV_SNAPSHOT:
+        for int_key in (
+            "step_id",
+            "index_version",
+            "free_pages",
+            "allocated_pages",
+            "pending_free_pages",
+            "cached_pages",
+        ):
+            if type(result[int_key]) is not int or result[int_key] < 0:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"kv.snapshot {int_key} must be nonnegative")
+        if not isinstance(result["extents"], list) or any(not isinstance(item, Mapping) for item in result["extents"]):
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "kv.snapshot extents must be a list of objects")
+        for idx, ext in enumerate(result["extents"]):
+            if "ownership" in ext:
+                validate_four_field_ownership_mapping(ext["ownership"], path=f"payload.extents[{idx}].ownership")
     return result
 
 

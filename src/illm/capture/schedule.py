@@ -16,7 +16,9 @@ from illm.domain.batched_events import (
     BatchedEventKind as BK,
     EVENT_CATALOG_V03,
     EVENT_ENVELOPE_VERSION_V03,
+    validate_four_field_ownership_mapping,
     validate_no_forbidden_v06_keys,
+    validate_no_forbidden_v07_keys,
 )
 from illm.domain.errors import ErrorCode, IllmError
 from illm.domain.streaming_events import thaw_metadata, validate_metadata
@@ -27,6 +29,7 @@ __all__ = [
     "SCHEDULE_CAPTURE_SCHEMA_VERSION",
     "ScheduleCaptureBundle",
     "ScheduleCaptureSession",
+    "build_kv_inspection_report",
     "build_schedule_inspection_report",
 ]
 
@@ -61,6 +64,7 @@ MANIFEST_FIELDS = {
     "files",
     "manifest_digest",
 }
+MANIFEST_FIELDS_V07 = MANIFEST_FIELDS | {"prefix_cache_policy", "prefix_cache_digest"}
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -139,8 +143,18 @@ def _validate_clean_metadata(value: Mapping[str, Any], *, name: str) -> dict[str
     return cleaned
 
 
-def _validate_plan_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    cleaned = _validate_clean_metadata(record, name="plan_record")
+def _validate_clean_v07_metadata(value: Mapping[str, Any], *, name: str) -> dict[str, Any]:
+    cleaned = validate_metadata(value, name=name)
+    validate_no_forbidden_v07_keys(cleaned, path=name)
+    return cleaned
+
+
+def _validate_plan_record(record: Mapping[str, Any], *, prefix_capability_absent: bool = True) -> dict[str, Any]:
+    cleaned = (
+        _validate_clean_metadata(record, name="plan_record")
+        if prefix_capability_absent
+        else _validate_clean_v07_metadata(record, name="plan_record")
+    )
     required = {
         "step_id",
         "snapshot_version",
@@ -217,6 +231,7 @@ def _validate_event_sequence(
     plans: tuple[dict[str, Any], ...],
     *,
     complete: bool,
+    prefix_capability_absent: bool = True,
 ) -> None:
     prev_ns = -1
     producer: str | None = None
@@ -225,6 +240,7 @@ def _validate_event_sequence(
     rolled_back_steps: set[int] = set()
     planned_chunks: dict[tuple[int, str, int, int], dict[str, Any]] = {}
     resolved_chunks: dict[tuple[int, str, int, int], str] = {}
+    eviction_stage: dict[tuple[str, str], str] = {}
 
     for idx, ev in enumerate(events):
         if ev.producer_seq_no != idx:
@@ -240,7 +256,15 @@ def _validate_event_sequence(
         prev_ns = ev.monotonic_ns
 
         payload = thaw_metadata(ev.payload)
-        validate_no_forbidden_v06_keys(payload, path="event.payload")
+        if prefix_capability_absent:
+            if 3310 <= int(ev.kind) <= 3399:
+                _fail(
+                    "V0.7 prefix events are forbidden when prefix_capability_absent is True",
+                    details={"kind": ev.kind.wire_name},
+                )
+            validate_no_forbidden_v06_keys(payload, path="event.payload")
+        else:
+            validate_no_forbidden_v07_keys(payload, path="event.payload")
 
         if ev.kind is BK.SCHEDULER_STEP:
             step_events_seen.add(int(payload["step_id"]))
@@ -274,6 +298,67 @@ def _validate_event_sequence(
             if key in resolved_chunks:
                 _fail("duplicate chunk resolution event", details={"key": list(key)})
             resolved_chunks[key] = ev.kind.wire_name
+        elif ev.kind is BK.KV_INDEX_ENTRY_REMOVED:
+            ev_key = (str(payload["transaction_id"]), str(payload["extent_id"]))
+            if ev_key in eviction_stage:
+                _fail(
+                    "duplicate KV_INDEX_ENTRY_REMOVED for eviction transaction",
+                    details={"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                )
+            before = payload["ownership_before"]
+            if before["request_lease_count"] != 0 or before["inflight_reader_writer_count"] != 0:
+                _fail(
+                    "eviction index removal occurred with active request lease or inflight access",
+                    details={"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                )
+            eviction_stage[ev_key] = "INDEX_REMOVED"
+        elif ev.kind is BK.KV_CACHE_OWNER_CLEARED:
+            ev_key = (str(payload["transaction_id"]), str(payload["extent_id"]))
+            prior = eviction_stage.get(ev_key)
+            if prior is None:
+                _fail(
+                    "KV_CACHE_OWNER_CLEARED lacks preceding KV_INDEX_ENTRY_REMOVED",
+                    ErrorCode.CAPTURE_INCOMPLETE,
+                    {"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                )
+            if prior != "INDEX_REMOVED":
+                _fail(
+                    "duplicate or out-of-order KV_CACHE_OWNER_CLEARED",
+                    details={"transaction_id": ev_key[0], "extent_id": ev_key[1], "prior_stage": prior},
+                )
+            after = payload["ownership_after"]
+            if after["cache_owner"] is not None or after["cache_indexed"] is not False:
+                _fail(
+                    "KV_CACHE_OWNER_CLEARED must leave cache_owner=None and cache_indexed=False",
+                    details={"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                )
+            eviction_stage[ev_key] = "OWNER_CLEARED"
+        elif ev.kind is BK.KV_PAGE_EVICTED:
+            ev_key = (str(payload["transaction_id"]), str(payload["extent_id"]))
+            prior = eviction_stage.get(ev_key)
+            if prior != "OWNER_CLEARED":
+                if prior == "PAGE_EVICTED":
+                    _fail(
+                        "duplicate KV_PAGE_EVICTED for eviction transaction",
+                        details={"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                    )
+                _fail(
+                    "KV_PAGE_EVICTED requires preceding KV_INDEX_ENTRY_REMOVED and KV_CACHE_OWNER_CLEARED",
+                    ErrorCode.CAPTURE_INCOMPLETE,
+                    {"transaction_id": ev_key[0], "extent_id": ev_key[1], "prior_stage": prior},
+                )
+            after = payload["ownership_after"]
+            if (
+                after["request_lease_count"] != 0
+                or after["inflight_reader_writer_count"] != 0
+                or after["cache_indexed"] is not False
+                or after["cache_owner"] is not None
+            ):
+                _fail(
+                    "KV_PAGE_EVICTED must leave zeroed four-field ownership_after",
+                    details={"transaction_id": ev_key[0], "extent_id": ev_key[1]},
+                )
+            eviction_stage[ev_key] = "PAGE_EVICTED"
 
     if complete:
         unresolved = sorted(set(planned_chunks) - set(resolved_chunks))
@@ -322,11 +407,13 @@ def _validate_event_sequence(
 
 @dataclass(slots=True)
 class ScheduleCaptureSession:
-    """Atomic R0 writer for V0.6 chunked schedule and AttentionPlanV2 metadata."""
+    """Atomic R0 writer for V0.6/V0.7 schedule, AttentionPlanV2, and prefix/KV metadata."""
 
     path: Path
     identity: Mapping[str, Any]
     chunk_policy: Mapping[str, Any]
+    prefix_capability_absent: bool = True
+    prefix_cache_policy: Mapping[str, Any] | None = None
     _events: list[BatchedEvent] = field(default_factory=list, init=False)
     _plans: list[dict[str, Any]] = field(default_factory=list, init=False)
     _request_summaries: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
@@ -336,15 +423,32 @@ class ScheduleCaptureSession:
     _incomplete_reasons: list[str] = field(default_factory=list, init=False)
     _identity: dict[str, Any] = field(init=False)
     _chunk_policy: dict[str, Any] = field(init=False)
+    _prefix_cache_policy: dict[str, Any] = field(init=False)
 
     def __post_init__(self) -> None:
+        if type(self.prefix_capability_absent) is not bool:
+            _fail("prefix_capability_absent must be a bool", ErrorCode.INVALID_ARGUMENT)
         requested_path = Path(self.path)
         _check_plain_path(requested_path)
         if requested_path.is_symlink():
             _fail("schedule capture root cannot be a symbolic link", ErrorCode.INVALID_ARGUMENT)
         self.path = requested_path.resolve()
-        self._identity = _validate_clean_metadata(self.identity, name="identity")
-        self._chunk_policy = _validate_clean_metadata(self.chunk_policy, name="chunk_policy")
+        if self.prefix_capability_absent:
+            if self.prefix_cache_policy is not None:
+                _fail(
+                    "prefix_cache_policy cannot be set when prefix_capability_absent is True",
+                    ErrorCode.INVALID_ARGUMENT,
+                )
+            self._identity = _validate_clean_metadata(self.identity, name="identity")
+            self._chunk_policy = _validate_clean_metadata(self.chunk_policy, name="chunk_policy")
+            self._prefix_cache_policy = {}
+        else:
+            self._identity = _validate_clean_v07_metadata(self.identity, name="identity")
+            self._chunk_policy = _validate_clean_v07_metadata(self.chunk_policy, name="chunk_policy")
+            self._prefix_cache_policy = _validate_clean_v07_metadata(
+                self.prefix_cache_policy if self.prefix_cache_policy is not None else {},
+                name="prefix_cache_policy",
+            )
         if self.root.exists() and any(self.root.iterdir()):
             _fail("schedule capture output must be a new or empty directory", ErrorCode.INVALID_ARGUMENT)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -359,13 +463,22 @@ class ScheduleCaptureSession:
             _fail("schedule capture session is closed", ErrorCode.INVALID_ARGUMENT)
         if not isinstance(event, BatchedEvent):
             _fail("schedule capture requires BatchedEvent instances", ErrorCode.INVALID_ARGUMENT)
-        validate_no_forbidden_v06_keys(thaw_metadata(event.payload), path="event.payload")
+        payload = thaw_metadata(event.payload)
+        if self.prefix_capability_absent:
+            if 3310 <= int(event.kind) <= 3399:
+                _fail(
+                    "V0.7 prefix events are forbidden when prefix_capability_absent is True",
+                    details={"kind": event.kind.wire_name},
+                )
+            validate_no_forbidden_v06_keys(payload, path="event.payload")
+        else:
+            validate_no_forbidden_v07_keys(payload, path="event.payload")
         reindexed = BatchedEvent(
             producer=event.producer,
             producer_seq_no=len(self._events),
             monotonic_ns=event.monotonic_ns,
             kind=event.kind,
-            payload=thaw_metadata(event.payload),
+            payload=payload,
             clock_domain=event.clock_domain,
             event_envelope_version=event.event_envelope_version,
             event_catalog=event.event_catalog,
@@ -379,7 +492,7 @@ class ScheduleCaptureSession:
     def record_plan(self, plan_record: Mapping[str, Any]) -> None:
         if self._closed:
             _fail("schedule capture session is closed", ErrorCode.INVALID_ARGUMENT)
-        validated = _validate_plan_record(plan_record)
+        validated = _validate_plan_record(plan_record, prefix_capability_absent=self.prefix_capability_absent)
         self._plans.append(validated)
 
     def record_request_summary(self, request_id: str, summary: Mapping[str, Any]) -> None:
@@ -387,7 +500,11 @@ class ScheduleCaptureSession:
             _fail("schedule capture session is closed", ErrorCode.INVALID_ARGUMENT)
         if not isinstance(request_id, str) or not request_id:
             _fail("request_id must be nonempty", ErrorCode.INVALID_ARGUMENT)
-        self._request_summaries[request_id] = _validate_clean_metadata(summary, name="request_summary")
+        self._request_summaries[request_id] = (
+            _validate_clean_metadata(summary, name="request_summary")
+            if self.prefix_capability_absent
+            else _validate_clean_v07_metadata(summary, name="request_summary")
+        )
 
     def _manifest(
         self,
@@ -404,7 +521,7 @@ class ScheduleCaptureSession:
             "event_envelope_version": EVENT_ENVELOPE_VERSION_V03,
             "event_catalog": EVENT_CATALOG_V03,
             "capabilities": list(CAPABILITIES),
-            "prefix_capability_absent": True,
+            "prefix_capability_absent": self.prefix_capability_absent,
             "privacy_mode": "metadata_only",
             "replayable": replayable,
             "non_replayable_reasons": list(reasons),
@@ -418,6 +535,10 @@ class ScheduleCaptureSession:
             "request_summaries": dict(sorted(self._request_summaries.items())),
             "files": dict(files),
         }
+        if not self.prefix_capability_absent:
+            policy_thawed = thaw_metadata(self._prefix_cache_policy)
+            manifest["prefix_cache_policy"] = policy_thawed
+            manifest["prefix_cache_digest"] = sha256_json(policy_thawed)
         manifest["manifest_digest"] = sha256_json(manifest)
         return manifest
 
@@ -426,7 +547,12 @@ class ScheduleCaptureSession:
         plans = tuple(self._plans)
         if finalized and self._critical_event_drop_count > 0:
             _fail("cannot finalize schedule capture with dropped critical events", ErrorCode.CAPTURE_INCOMPLETE)
-        _validate_event_sequence(events, plans, complete=finalized)
+        _validate_event_sequence(
+            events,
+            plans,
+            complete=finalized,
+            prefix_capability_absent=self.prefix_capability_absent,
+        )
 
         events_bytes = b"".join(canonical_json_bytes(ev.to_dict()) + b"\n" for ev in events)
         plans_bytes = b"".join(canonical_json_bytes(plan) + b"\n" for plan in plans)
@@ -510,9 +636,16 @@ class ScheduleCaptureBundle:
         if manifest_path.is_symlink() or not manifest_path.is_file():
             _fail("schedule capture manifest is missing or linked", ErrorCode.CAPTURE_INCOMPLETE)
         manifest = _read_json(manifest_path)
-        if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS:
+        if not isinstance(manifest, dict) or type(manifest.get("prefix_capability_absent")) is not bool:
             _fail("schedule capture manifest fields are invalid")
-        validate_no_forbidden_v06_keys(manifest, path="manifest")
+        prefix_absent = bool(manifest["prefix_capability_absent"])
+        expected_manifest_fields = MANIFEST_FIELDS if prefix_absent else MANIFEST_FIELDS_V07
+        if set(manifest) != expected_manifest_fields:
+            _fail("schedule capture manifest fields are invalid")
+        if prefix_absent:
+            validate_no_forbidden_v06_keys(manifest, path="manifest")
+        else:
+            validate_no_forbidden_v07_keys(manifest, path="manifest")
 
         if manifest.get("capture_kind") != SCHEDULE_CAPTURE_KIND:
             _fail("unsupported schedule capture kind", ErrorCode.UNSUPPORTED_SCHEMA)
@@ -543,12 +676,16 @@ class ScheduleCaptureBundle:
             manifest["event_envelope_version"] != EVENT_ENVELOPE_VERSION_V03
             or manifest["event_catalog"] != EVENT_CATALOG_V03
             or manifest["capabilities"] != CAPABILITIES
-            or manifest["prefix_capability_absent"] is not True
             or manifest["privacy_mode"] != "metadata_only"
         ):
             _fail("schedule capture capability/privacy contract is unsupported", ErrorCode.UNSUPPORTED_SCHEMA)
         if manifest["chunk_policy_digest"] != sha256_json(manifest["chunk_policy"]):
             _fail("schedule capture chunk_policy_digest mismatch")
+        if not prefix_absent:
+            if not isinstance(manifest["prefix_cache_policy"], dict) or manifest["prefix_cache_digest"] != sha256_json(
+                manifest["prefix_cache_policy"]
+            ):
+                _fail("schedule capture prefix_cache_digest mismatch")
 
         files = manifest["files"]
         if not isinstance(files, dict) or set(files) != {*FACT_FILES, CHECKSUM_FILE}:
@@ -566,7 +703,13 @@ class ScheduleCaptureBundle:
             raise IllmError(ErrorCode.CAPTURE_CORRUPT, "schedule capture JSONL is unreadable") from exc
 
         events = tuple(BatchedEvent.from_dict(_decode_json(line, artifact=FACT_FILES[0])) for line in event_lines)
-        plans = tuple(_validate_plan_record(_decode_json(line, artifact=FACT_FILES[1])) for line in plan_lines)
+        plans = tuple(
+            _validate_plan_record(
+                _decode_json(line, artifact=FACT_FILES[1]),
+                prefix_capability_absent=prefix_absent,
+            )
+            for line in plan_lines
+        )
 
         if type(manifest["event_count"]) is not int or manifest["event_count"] != len(events):
             _fail("schedule capture event_count differs from manifest")
@@ -575,7 +718,12 @@ class ScheduleCaptureBundle:
         if type(manifest["step_count"]) is not int or manifest["step_count"] != len(plans):
             _fail("schedule capture step_count differs from manifest")
 
-        _validate_event_sequence(events, plans, complete=True)
+        _validate_event_sequence(
+            events,
+            plans,
+            complete=True,
+            prefix_capability_absent=prefix_absent,
+        )
 
         complete_path = root / COMPLETE_FILE
         if complete_path.read_text(encoding="ascii") != manifest["manifest_digest"] + "\n":
@@ -598,6 +746,27 @@ class ScheduleCaptureBundle:
             request_summaries=self.manifest["request_summaries"],
             show_token_budget=show_token_budget,
             show_attention_plan=show_attention_plan,
+        )
+
+    def kv_inspection_report(
+        self,
+        *,
+        show_prefix_index: bool = True,
+        show_ownership: bool = True,
+        show_evictions: bool = True,
+    ) -> dict[str, Any]:
+        """Build canonical R0 KV/prefix inspection report answering v0.7 §9.1 questions."""
+        prefix_absent = bool(self.manifest["prefix_capability_absent"])
+        return build_kv_inspection_report(
+            events=self.events,
+            plans=self.plans,
+            prefix_cache_policy=self.manifest.get("prefix_cache_policy", {}),
+            prefix_cache_digest=self.manifest.get("prefix_cache_digest"),
+            request_summaries=self.manifest["request_summaries"],
+            prefix_capability_absent=prefix_absent,
+            show_prefix_index=show_prefix_index,
+            show_ownership=show_ownership,
+            show_evictions=show_evictions,
         )
 
 
@@ -742,4 +911,314 @@ def build_schedule_inspection_report(
         },
     }
     validate_no_forbidden_v06_keys(report, path="inspection_report")
+    return report
+
+
+def _eviction_eligibility_summary(ownership: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    if int(ownership["request_lease_count"]) > 0:
+        reasons.append("request_lease_count > 0")
+    if int(ownership["inflight_reader_writer_count"]) > 0:
+        reasons.append("inflight_reader_writer_count > 0")
+    if not bool(ownership["cache_indexed"]):
+        reasons.append("cache_indexed is False")
+    if ownership["cache_owner"] is None:
+        reasons.append("cache_owner is None")
+    return (len(reasons) == 0, reasons)
+
+
+def build_kv_inspection_report(
+    *,
+    events: Sequence[BatchedEvent],
+    plans: Sequence[Mapping[str, Any]],
+    prefix_cache_policy: Mapping[str, Any],
+    prefix_cache_digest: str | None,
+    request_summaries: Mapping[str, Mapping[str, Any]],
+    prefix_capability_absent: bool = False,
+    show_prefix_index: bool = True,
+    show_ownership: bool = True,
+    show_evictions: bool = True,
+) -> dict[str, Any]:
+    """Build canonical R0 KV/prefix inspection report answering v0.7 §9.1 questions."""
+    if not show_prefix_index and not show_ownership and not show_evictions:
+        show_prefix_index = True
+        show_ownership = True
+        show_evictions = True
+
+    lookups: list[dict[str, Any]] = []
+    request_prefix_summary: dict[str, dict[str, Any]] = {}
+    for req_id, summary in sorted(request_summaries.items()):
+        request_prefix_summary[req_id] = {
+            "request_id": req_id,
+            "matched_prefix_tokens": summary.get("matched_prefix_tokens", 0),
+            "reused_prefix_tokens": summary.get("reused_prefix_tokens", 0),
+            "forced_recompute_tokens": summary.get("forced_recompute_tokens", 0),
+            "locally_computed_prompt_tokens": summary.get(
+                "locally_computed_prompt_tokens",
+                summary.get("total_prefill_tokens", 0),
+            ),
+            "lookups": [],
+        }
+
+    extents_by_id: dict[str, dict[str, Any]] = {}
+    ownership_events: list[dict[str, Any]] = []
+    index_version_transitions: list[dict[str, Any]] = []
+    eviction_tx_order: list[tuple[str, str]] = []
+    eviction_tx_map: dict[tuple[str, str], dict[str, Any]] = {}
+    kv_snapshots: list[dict[str, Any]] = []
+    latest_index_version = 0
+
+    def _ensure_extent(ext_id: str) -> dict[str, Any]:
+        if ext_id not in extents_by_id:
+            extents_by_id[ext_id] = {
+                "extent_id": ext_id,
+                "opaque_path_id": None,
+                "opaque_namespace": None,
+                "prefix_key_digest": None,
+                "page_count": None,
+                "lru_seq": None,
+                "handles": [],
+                "ownership": {
+                    "request_lease_count": 0,
+                    "inflight_reader_writer_count": 0,
+                    "cache_indexed": False,
+                    "cache_owner": None,
+                },
+                "state": "unknown",
+            }
+        return extents_by_id[ext_id]
+
+    for ev in events:
+        payload = thaw_metadata(ev.payload)
+        if ev.kind is BK.KV_PREFIX_LOOKUP:
+            latest_index_version = max(latest_index_version, int(payload["index_version"]))
+            lookup_entry = {
+                "seq_no": ev.producer_seq_no,
+                "monotonic_ns": ev.monotonic_ns,
+                **payload,
+            }
+            lookups.append(lookup_entry)
+            rid = str(payload["request_id"])
+            req_entry = request_prefix_summary.setdefault(
+                rid,
+                {
+                    "request_id": rid,
+                    "matched_prefix_tokens": 0,
+                    "reused_prefix_tokens": 0,
+                    "forced_recompute_tokens": 0,
+                    "locally_computed_prompt_tokens": 0,
+                    "lookups": [],
+                },
+            )
+            req_entry["matched_prefix_tokens"] = payload["matched_prefix_tokens"]
+            req_entry["reused_prefix_tokens"] = payload["reused_prefix_tokens"]
+            req_entry["forced_recompute_tokens"] = payload["forced_recompute_tokens"]
+            req_entry["locally_computed_prompt_tokens"] = payload["locally_computed_prompt_tokens"]
+            req_entry["opaque_namespace"] = payload["opaque_namespace"]
+            req_entry["prefix_key_digest"] = payload["prefix_key_digest"]
+            req_entry["lookups"].append(lookup_entry)
+        elif ev.kind in {
+            BK.KV_REQUEST_LEASE_ACQUIRED,
+            BK.KV_REQUEST_LEASE_RELEASED,
+            BK.KV_INFLIGHT_ACCESS_STARTED,
+            BK.KV_INFLIGHT_ACCESS_FINISHED,
+            BK.KV_PREFIX_INSERTED,
+            BK.KV_INDEX_ENTRY_REMOVED,
+            BK.KV_CACHE_OWNER_CLEARED,
+            BK.KV_PAGE_EVICTED,
+        }:
+            ext_id = str(payload["extent_id"])
+            tx_id = str(payload["transaction_id"])
+            expected_ver = int(payload["expected_index_version"])
+            actual_ver = int(payload["actual_index_version"])
+            latest_index_version = max(latest_index_version, expected_ver, actual_ver)
+
+            ownership_events.append(
+                {
+                    "seq_no": ev.producer_seq_no,
+                    "monotonic_ns": ev.monotonic_ns,
+                    "kind": ev.kind.wire_name,
+                    **payload,
+                }
+            )
+            index_version_transitions.append(
+                {
+                    "seq_no": ev.producer_seq_no,
+                    "kind": ev.kind.wire_name,
+                    "transaction_id": tx_id,
+                    "extent_id": ext_id,
+                    "expected_index_version": expected_ver,
+                    "actual_index_version": actual_ver,
+                    "version_changed": actual_ver != expected_ver,
+                }
+            )
+
+            ext = _ensure_extent(ext_id)
+            ext["handles"] = list(payload["handles"])
+            ext["ownership"] = validate_four_field_ownership_mapping(
+                payload["ownership_after"],
+                path="kv_inspection_report.extent.ownership",
+            )
+            if ev.kind is BK.KV_PREFIX_INSERTED:
+                ext["opaque_path_id"] = payload["opaque_path_id"]
+                ext["opaque_namespace"] = payload["opaque_namespace"]
+                ext["prefix_key_digest"] = payload["prefix_key_digest"]
+                ext["page_count"] = payload["page_count"]
+                ext["state"] = "indexed"
+            elif ev.kind is BK.KV_INDEX_ENTRY_REMOVED:
+                ext["opaque_path_id"] = payload["opaque_path_id"]
+                ext["lru_seq"] = payload["lru_seq"]
+                ext["state"] = "index_removed"
+                tx_key = (tx_id, ext_id)
+                if tx_key not in eviction_tx_map:
+                    eviction_tx_order.append(tx_key)
+                    eviction_tx_map[tx_key] = {
+                        "transaction_id": tx_id,
+                        "extent_id": ext_id,
+                        "opaque_path_id": payload["opaque_path_id"],
+                        "eviction_reason": payload["eviction_reason"],
+                        "lru_seq": payload["lru_seq"],
+                        "linearization_point_index_version": actual_ver,
+                        "handles": list(payload["handles"]),
+                        "stage_2_index_removed": {
+                            "seq_no": ev.producer_seq_no,
+                            "expected_index_version": expected_ver,
+                            "actual_index_version": actual_ver,
+                            "ownership_before": dict(payload["ownership_before"]),
+                            "ownership_after": dict(payload["ownership_after"]),
+                        },
+                        "stage_3_cache_owner_cleared": None,
+                        "stage_4_page_evicted": None,
+                        "old_epochs": None,
+                        "new_epochs": None,
+                        "completed": False,
+                    }
+            elif ev.kind is BK.KV_CACHE_OWNER_CLEARED:
+                ext["state"] = "owner_cleared"
+                tx_key = (tx_id, ext_id)
+                tx_rec = eviction_tx_map.get(tx_key)
+                if tx_rec is not None:
+                    tx_rec["stage_3_cache_owner_cleared"] = {
+                        "seq_no": ev.producer_seq_no,
+                        "previous_cache_owner": payload["previous_cache_owner"],
+                        "expected_index_version": expected_ver,
+                        "actual_index_version": actual_ver,
+                        "ownership_before": dict(payload["ownership_before"]),
+                        "ownership_after": dict(payload["ownership_after"]),
+                    }
+            elif ev.kind is BK.KV_PAGE_EVICTED:
+                ext["state"] = "evicted"
+                tx_key = (tx_id, ext_id)
+                tx_rec = eviction_tx_map.get(tx_key)
+                if tx_rec is not None:
+                    tx_rec["stage_4_page_evicted"] = {
+                        "seq_no": ev.producer_seq_no,
+                        "old_epochs": list(payload["old_epochs"]),
+                        "new_epochs": list(payload["new_epochs"]),
+                        "fence_completed": payload["fence_completed"],
+                        "expected_index_version": expected_ver,
+                        "actual_index_version": actual_ver,
+                        "ownership_before": dict(payload["ownership_before"]),
+                        "ownership_after": dict(payload["ownership_after"]),
+                    }
+                    tx_rec["old_epochs"] = list(payload["old_epochs"])
+                    tx_rec["new_epochs"] = list(payload["new_epochs"])
+                    tx_rec["completed"] = True
+        elif ev.kind is BK.KV_SNAPSHOT:
+            latest_index_version = max(latest_index_version, int(payload["index_version"]))
+            kv_snapshots.append(
+                {
+                    "seq_no": ev.producer_seq_no,
+                    "monotonic_ns": ev.monotonic_ns,
+                    **payload,
+                }
+            )
+            for snap_ext in payload["extents"]:
+                if isinstance(snap_ext, Mapping) and isinstance(snap_ext.get("extent_id"), str):
+                    ext = _ensure_extent(str(snap_ext["extent_id"]))
+                    if "opaque_path_id" in snap_ext:
+                        ext["opaque_path_id"] = snap_ext["opaque_path_id"]
+                    if "opaque_namespace" in snap_ext:
+                        ext["opaque_namespace"] = snap_ext["opaque_namespace"]
+                    if "handles" in snap_ext and isinstance(snap_ext["handles"], list):
+                        ext["handles"] = list(snap_ext["handles"])
+                    if "ownership" in snap_ext and isinstance(snap_ext["ownership"], Mapping):
+                        ext["ownership"] = validate_four_field_ownership_mapping(
+                            snap_ext["ownership"],
+                            path="kv_inspection_report.snapshot.extent.ownership",
+                        )
+                    if "lru_seq" in snap_ext:
+                        ext["lru_seq"] = snap_ext["lru_seq"]
+                    if ext["state"] == "unknown":
+                        ext["state"] = "indexed" if ext["ownership"]["cache_indexed"] else "unindexed"
+
+    ownership_table: dict[str, dict[str, Any]] = {}
+    for ext_id in sorted(extents_by_id):
+        ext = extents_by_id[ext_id]
+        eligible, blockers = _eviction_eligibility_summary(ext["ownership"])
+        ownership_table[ext_id] = {
+            "extent_id": ext_id,
+            "state": ext["state"],
+            "handles": list(ext["handles"]),
+            "ownership": dict(ext["ownership"]),
+            "eviction_eligible": eligible,
+            "blocking_reasons": blockers,
+            "cache_owner_blocks_eviction": False,
+        }
+
+    eviction_transactions = [eviction_tx_map[key] for key in eviction_tx_order]
+    completed_evictions = sum(1 for item in eviction_transactions if item["completed"])
+    incomplete_evictions = len(eviction_transactions) - completed_evictions
+
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "capability": "R0",
+        "prefix_capability_absent": prefix_capability_absent,
+        "privacy_mode": "metadata_only",
+        "prefix_cache_policy": thaw_metadata(prefix_cache_policy),
+        "prefix_cache_digest": prefix_cache_digest,
+        "step_count": len(plans),
+        "event_count": len(events),
+        "latest_index_version": latest_index_version,
+        "request_prefix_summary": request_prefix_summary,
+        "kv_snapshots": kv_snapshots,
+        "evidence_boundaries": {
+            "recorded": [
+                "prefix_lookup_counts",
+                "opaque_radix_paths_and_page_handle_epochs",
+                "four_field_ownership_transitions",
+                "index_version_transitions",
+                "staged_eviction_linearization_transactions",
+                "kv_snapshots",
+            ],
+            "estimated": [],
+            "unsupported": [
+                "R1_canonical_state_reducer",
+                "raw_token_ids",
+                "kv_tensor_contents",
+            ],
+        },
+    }
+    if show_prefix_index:
+        report["prefix_index"] = {
+            "latest_index_version": latest_index_version,
+            "lookups": lookups,
+            "extents": [extents_by_id[ext_id] for ext_id in sorted(extents_by_id)],
+            "index_version_transitions": index_version_transitions,
+        }
+    if show_ownership:
+        report["ownership"] = {
+            "ownership_table": ownership_table,
+            "ownership_events": ownership_events,
+        }
+    if show_evictions:
+        report["evictions"] = {
+            "completed_eviction_count": completed_evictions,
+            "incomplete_eviction_count": incomplete_evictions,
+            "transactions": eviction_transactions,
+        }
+    if prefix_capability_absent:
+        validate_no_forbidden_v06_keys(report, path="kv_inspection_report")
+    else:
+        validate_no_forbidden_v07_keys(report, path="kv_inspection_report")
     return report

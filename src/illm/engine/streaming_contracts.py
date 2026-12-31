@@ -25,6 +25,9 @@ class GenerationRequest:
     add_bos: bool | None = None
     capture: Path | None = None
     telemetry: str = "metrics"
+    prefix_namespace: str | None = None
+    prefix_namespace_salt: str | None = None
+    input_template_digest: str | None = None
 
     def __post_init__(self) -> None:
         def invalid(message: str) -> None:
@@ -53,6 +56,21 @@ class GenerationRequest:
             invalid("capture must be a Path")
         if not isinstance(self.telemetry, str) or self.telemetry not in {"off", "metrics", "request", "ops"}:
             invalid("telemetry must be off, metrics, request or ops")
+        if self.prefix_namespace is not None and (
+            not isinstance(self.prefix_namespace, str)
+            or re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", self.prefix_namespace) is None
+        ):
+            invalid("prefix_namespace must be a nonempty opaque safe ASCII identifier or None")
+        if self.prefix_namespace_salt is not None and (
+            not isinstance(self.prefix_namespace_salt, str)
+            or re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", self.prefix_namespace_salt) is None
+        ):
+            invalid("prefix_namespace_salt must be a nonempty opaque safe ASCII identifier or None")
+        if self.input_template_digest is not None and (
+            not isinstance(self.input_template_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.input_template_digest) is None
+        ):
+            invalid("input_template_digest must be a 64-hex sha256 digest or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,12 +131,52 @@ class MetadataChunk:
     accepted_ns: int
     numerical_policy: NumericalExecutionPolicyV1 | None = None
     execution_binding: ExecutionBindingV1 | None = None
+    prefix_index_mode: str | None = None
+    opaque_namespace: str | None = None
+    matched_prefix_tokens: int | None = None
+    reused_prefix_tokens: int | None = None
+    forced_recompute_tokens: int | None = None
+    locally_computed_prompt_tokens: int | None = None
     kind: str = field(default="metadata", init=False)
+
+    def __post_init__(self) -> None:
+        if self.prefix_index_mode is not None and (
+            not isinstance(self.prefix_index_mode, str) or self.prefix_index_mode not in {"none", "radix"}
+        ):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "MetadataChunk prefix_index_mode must be none, radix, or None")
+        if self.opaque_namespace is not None and (
+            not isinstance(self.opaque_namespace, str) or not self.opaque_namespace
+        ):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "MetadataChunk opaque_namespace must be nonempty or None")
+        for name in (
+            "matched_prefix_tokens",
+            "reused_prefix_tokens",
+            "forced_recompute_tokens",
+            "locally_computed_prompt_tokens",
+        ):
+            val = getattr(self, name)
+            if val is not None and (type(val) is not int or val < 0):
+                raise IllmError(ErrorCode.INVALID_ARGUMENT, f"MetadataChunk {name} must be nonnegative or None")
+        if self.reused_prefix_tokens is not None and self.reused_prefix_tokens > self.input_tokens:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "MetadataChunk reused_prefix_tokens cannot exceed input_tokens",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value.pop("numerical_policy")
         value.pop("execution_binding")
+        for key in (
+            "prefix_index_mode",
+            "opaque_namespace",
+            "matched_prefix_tokens",
+            "reused_prefix_tokens",
+            "forced_recompute_tokens",
+            "locally_computed_prompt_tokens",
+        ):
+            if value[key] is None:
+                value.pop(key)
         if self.numerical_policy is not None:
             if self.execution_binding is None:
                 raise IllmError(ErrorCode.INVALID_ARGUMENT, "policy metadata requires execution binding")

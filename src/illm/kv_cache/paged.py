@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Sequence
 
 import torch
@@ -14,6 +14,7 @@ from torch import Tensor
 from illm.kv_cache.layout import PagedKVLayoutSpec
 from illm.model.reference import TORCH_DTYPES
 from illm.model.spec import ModelError
+from illm.prefix_cache.ownership import AccessKind, CacheOwnershipV1
 
 if TYPE_CHECKING:
     from illm.executor.fence import CompletionFence
@@ -75,6 +76,11 @@ class _PageRecord:
     allocation_epoch: int = 0
     owner_request_id: str | None = None
     pending_fences: tuple[CompletionFence, ...] = ()
+    request_leases: dict[str, str] = field(default_factory=dict)
+    inflight_tickets: dict[str, AccessKind] = field(default_factory=dict)
+    cache_indexed: bool = False
+    cache_owner: str | None = None
+    quarantined: bool = False
 
 
 class PageTable:
@@ -95,6 +101,8 @@ class PageTable:
         self._valid_tokens = 0
         self._committed_token_ids: tuple[int, ...] = ()
         self._active_lease: PagedWriteLease | None = None
+        self._shared_prefix_pages = 0
+        self._prefix_lease_id: str | None = None
 
     @property
     def table_version(self) -> int:
@@ -117,6 +125,18 @@ class PageTable:
         return self._active_lease
 
     @property
+    def shared_prefix_pages(self) -> int:
+        return self._shared_prefix_pages
+
+    @property
+    def prefix_lease_id(self) -> str | None:
+        return self._prefix_lease_id
+
+    @property
+    def private_pages(self) -> int:
+        return max(0, len(self._pages) - self._shared_prefix_pages)
+
+    @property
     def capacity_tokens(self) -> int:
         return len(self._pages) * self.page_size_tokens
 
@@ -136,6 +156,8 @@ class PageTable:
         self._pages = ()
         self._valid_tokens = 0
         self._committed_token_ids = ()
+        self._shared_prefix_pages = 0
+        self._prefix_lease_id = None
         self._table_version += 1
         return detached
 
@@ -143,6 +165,8 @@ class PageTable:
         if suffix_count <= 0:
             return ()
         keep_count = len(self._pages) - suffix_count
+        if keep_count < self._shared_prefix_pages:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot detach shared prefix pages as private suffix")
         detached = self._pages[keep_count:]
         self._pages = self._pages[:keep_count]
         self._table_version += 1
@@ -226,6 +250,18 @@ class PageAllocator:
         return sum(1 for rec in self._records if rec.state == "PENDING_FREE")
 
     @property
+    def cached_pages(self) -> int:
+        if self._closed:
+            return 0
+        return sum(1 for rec in self._records if rec.state == "ALLOCATED" and rec.cache_indexed)
+
+    @property
+    def quarantined_pages(self) -> int:
+        if self._closed:
+            return 0
+        return sum(1 for rec in self._records if rec.quarantined)
+
+    @property
     def unhealthy(self) -> bool:
         return self._unhealthy
 
@@ -272,6 +308,36 @@ class PageAllocator:
         rec = self._records[page_id]
         return PageHandleV1(self.allocator_instance_id, rec.page_id, rec.allocation_epoch)
 
+    def ownership_snapshot(self, page_id: int) -> CacheOwnershipV1:
+        if type(page_id) is not int or not 0 <= page_id < self.layout.num_pages:
+            raise ModelError("INVALID_ARGUMENT", "page_id is out of range")
+        rec = self._records[page_id]
+        return CacheOwnershipV1(
+            request_lease_count=len(rec.request_leases),
+            inflight_reader_writer_count=len(rec.inflight_tickets),
+            cache_indexed=rec.cache_indexed,
+            cache_owner=rec.cache_owner,
+        )
+
+    def quarantine_pages(self, handles: Sequence[PageHandleV1]) -> None:
+        if self._closed:
+            raise ModelError("INVALID_ARGUMENT", "paged KV allocator is closed")
+        for handle in handles:
+            if not isinstance(handle, PageHandleV1):
+                raise ModelError("EXECUTION_STATE_UNKNOWN", "handle must be a PageHandleV1")
+            if handle.allocator_instance_id != self.allocator_instance_id:
+                raise ModelError(
+                    "EXECUTION_STATE_UNKNOWN",
+                    "stale PageHandleV1 allocator_instance_id mismatch",
+                    field="allocator_instance_id",
+                )
+            if not 0 <= handle.page_id < self.layout.num_pages:
+                raise ModelError("EXECUTION_STATE_UNKNOWN", "PageHandleV1 page_id is out of range", field="page_id")
+            rec = self._records[handle.page_id]
+            rec.quarantined = True
+            rec.cache_indexed = False
+        self._unhealthy = True
+
     def set_epoch_for_test(self, page_id: int, epoch: int) -> None:
         """Testing helper to exercise uint64 epoch overflow without 2^64 steps."""
         self._require_open()
@@ -287,6 +353,7 @@ class PageAllocator:
         *,
         expected_state: PageState | None = "ALLOCATED",
         expected_request_id: str | None = None,
+        require_writable: bool = False,
     ) -> _PageRecord:
         self._require_open()
         if not isinstance(handle, PageHandleV1):
@@ -306,18 +373,42 @@ class PageAllocator:
                 "stale PageHandleV1 allocation_epoch mismatch (ABA rejected)",
                 field="allocation_epoch",
             )
+        if rec.quarantined:
+            raise ModelError(
+                "EXECUTION_STATE_UNKNOWN",
+                "page is quarantined",
+                field="quarantined",
+            )
         if expected_state is not None and rec.state != expected_state:
             raise ModelError(
                 "EXECUTION_STATE_UNKNOWN",
                 f"PageHandleV1 page state is {rec.state}, expected {expected_state}",
                 field="page_state",
             )
-        if expected_request_id is not None and rec.owner_request_id != expected_request_id:
-            raise ModelError(
-                "EXECUTION_STATE_UNKNOWN",
-                "PageHandleV1 owner request mismatch",
-                field="owner_request_id",
-            )
+        if expected_request_id is not None:
+            if require_writable:
+                if (
+                    rec.owner_request_id != expected_request_id
+                    or rec.cache_indexed
+                    or rec.cache_owner is not None
+                    or len(rec.request_leases) > 1
+                    or (rec.request_leases and expected_request_id not in rec.request_leases)
+                ):
+                    raise ModelError(
+                        "EXECUTION_STATE_UNKNOWN",
+                        "PageHandleV1 is not writable by request (shared or cache-published)",
+                        field="owner_request_id",
+                    )
+            else:
+                if (
+                    rec.owner_request_id != expected_request_id
+                    and expected_request_id not in rec.request_leases
+                ):
+                    raise ModelError(
+                        "EXECUTION_STATE_UNKNOWN",
+                        "PageHandleV1 owner request mismatch",
+                        field="owner_request_id",
+                    )
         return rec
 
     def register_reader_fence(self, handles: Sequence[PageHandleV1], fence: CompletionFence) -> None:
@@ -340,6 +431,8 @@ class PageAllocator:
         if any(fence.is_complete() is not True for fence in extra_fences):
             return True
         for handle in page_table.pages:
+            if self._records[handle.page_id].inflight_tickets:
+                return True
             fences = self._active_reader_fences.get(handle.page_id)
             if not fences:
                 continue
@@ -364,7 +457,15 @@ class PageAllocator:
         for _ in range(count):
             pid = self._free_ids.popleft()
             rec = self._records[pid]
-            if rec.state != "FREE" or rec.owner_request_id is not None:
+            if (
+                rec.state != "FREE"
+                or rec.owner_request_id is not None
+                or rec.quarantined
+                or rec.request_leases
+                or rec.inflight_tickets
+                or rec.cache_indexed
+                or rec.cache_owner is not None
+            ):
                 raise ModelError("EXECUTION_STATE_UNKNOWN", "free list page record is corrupt")
             rec.state = "RESERVED"
             rec.owner_request_id = request_id
@@ -387,6 +488,7 @@ class PageAllocator:
             rec = self._records[handle.page_id]
             rec.state = "FREE"
             rec.owner_request_id = None
+            rec.request_leases.clear()
             self._free_ids.append(handle.page_id)
         reservation.state = "rolled_back"
 
@@ -417,6 +519,7 @@ class PageAllocator:
         for handle in reservation.handles:
             rec = self._records[handle.page_id]
             rec.state = "ALLOCATED"
+            rec.request_leases[reservation.request_id] = f"priv:{reservation.request_id}"
         reservation.state = "committed"
         page_table._attach_pages(reservation.handles)
         return page_table
@@ -441,11 +544,21 @@ class PageAllocator:
                 handle,
                 expected_state="ALLOCATED",
                 expected_request_id=page_table.request_id,
+                require_writable=False,
             )
         base_fences = _normalize_fences(fences)
         detached = page_table._detach_all()
-        self._move_to_pending_free(detached, base_fences)
-        return detached
+        to_pending_free: list[PageHandleV1] = []
+        for handle in detached:
+            rec = self._records[handle.page_id]
+            rec.request_leases.pop(page_table.request_id, None)
+            if rec.owner_request_id == page_table.request_id:
+                rec.owner_request_id = None
+            if rec.cache_owner is None and not rec.cache_indexed and not rec.request_leases:
+                to_pending_free.append(handle)
+        pending_tuple = tuple(to_pending_free)
+        self._move_to_pending_free(pending_tuple, base_fences)
+        return pending_tuple
 
     def _detach_suffix_and_pending_free(
         self,
@@ -462,9 +575,13 @@ class PageAllocator:
                 handle,
                 expected_state="ALLOCATED",
                 expected_request_id=page_table.request_id,
+                require_writable=True,
             )
         base_fences = _normalize_fences(fences)
         detached = page_table._detach_suffix(suffix_count)
+        for handle in detached:
+            rec = self._records[handle.page_id]
+            rec.request_leases.pop(page_table.request_id, None)
         self._move_to_pending_free(detached, base_fences)
         return detached
 
@@ -478,6 +595,10 @@ class PageAllocator:
             extra = tuple(self._active_reader_fences.pop(handle.page_id, ()))
             rec.state = "PENDING_FREE"
             rec.owner_request_id = None
+            rec.cache_indexed = False
+            rec.cache_owner = None
+            rec.request_leases.clear()
+            rec.inflight_tickets.clear()
             rec.pending_fences = (*base_fences, *extra)
 
     def reclaim_completed(self) -> tuple[PageHandleV1, ...]:
@@ -517,7 +638,12 @@ class PageAllocator:
         expected_request_id: str,
     ) -> None:
         keys, values = self._require_open()
-        self.validate_handle(handle, expected_state="ALLOCATED", expected_request_id=expected_request_id)
+        self.validate_handle(
+            handle,
+            expected_state="ALLOCATED",
+            expected_request_id=expected_request_id,
+            require_writable=True,
+        )
         if not 0 <= slot_in_page < self.layout.page_size_tokens:
             raise ModelError("INVALID_ARGUMENT", "slot_in_page is outside page_size_tokens")
         keys[handle.page_id, layer, :, slot_in_page, :].copy_(key_vec)
@@ -779,6 +905,7 @@ class PagedKVStore:
                 handle,
                 expected_state="ALLOCATED",
                 expected_request_id=page_table.request_id,
+                require_writable=True,
             )
             keys[handle.page_id, layer, :, slot_start:slot_start + chunk, :].copy_(
                 key[0, :, offset:offset + chunk, :]
@@ -873,6 +1000,90 @@ class PagedKVStore:
             self.allocator.reclaim_completed()
         lease._state = "aborted"
         page_table._active_lease = None
+
+    def attach_cached_prefix_pages(
+        self,
+        page_table: PageTable,
+        handles: tuple[PageHandleV1, ...],
+        token_ids: tuple[int, ...],
+        request_lease_id: str,
+    ) -> None:
+        self._require_open()
+        if not isinstance(page_table, PageTable) or self._tables.get(page_table.request_id) is not page_table:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "PageTable is not owned by this PagedKVStore")
+        if page_table.valid_tokens != 0 or page_table.pages or page_table.active_lease is not None:
+            raise ModelError("INVALID_ARGUMENT", "attach_cached_prefix_pages requires an empty PageTable")
+        if not isinstance(request_lease_id, str) or not request_lease_id:
+            raise ModelError("INVALID_ARGUMENT", "request_lease_id must be a nonempty string")
+        if not isinstance(handles, tuple) or not handles:
+            raise ModelError("INVALID_ARGUMENT", "handles must be a nonempty tuple of PageHandleV1")
+        if (
+            not isinstance(token_ids, tuple)
+            or len(token_ids) != len(handles) * self.layout.page_size_tokens
+            or any(type(t) is not int or t < 0 for t in token_ids)
+        ):
+            raise ModelError(
+                "INVALID_ARGUMENT",
+                "token_ids must be a tuple of nonnegative ints matching handles * page_size_tokens",
+            )
+        for handle in handles:
+            rec = self.allocator.validate_handle(handle, expected_state="ALLOCATED")
+            if not rec.cache_indexed or rec.cache_owner is None:
+                raise ModelError(
+                    "EXECUTION_STATE_UNKNOWN",
+                    "cannot attach unindexed or unowned page as cached prefix",
+                )
+            existing_lease = rec.request_leases.get(page_table.request_id)
+            if existing_lease is not None and existing_lease != request_lease_id:
+                raise ModelError(
+                    "EXECUTION_STATE_UNKNOWN",
+                    "conflicting request_lease_id on cached prefix page",
+                )
+        for handle in handles:
+            rec = self.allocator._records[handle.page_id]
+            rec.request_leases[page_table.request_id] = request_lease_id
+        page_table._attach_pages(handles)
+        page_table._valid_tokens = len(token_ids)
+        page_table._committed_token_ids = token_ids
+        page_table._shared_prefix_pages = len(handles)
+        page_table._prefix_lease_id = request_lease_id
+
+    def begin_inflight_access(
+        self,
+        handles: Sequence[PageHandleV1],
+        ticket_id: str,
+        access_kind: AccessKind,
+    ) -> None:
+        self._require_open()
+        if not isinstance(ticket_id, str) or not ticket_id:
+            raise ModelError("INVALID_ARGUMENT", "ticket_id must be a nonempty string")
+        if access_kind not in ("read", "write", "read_write"):
+            raise ModelError("INVALID_ARGUMENT", "access_kind must be read, write, or read_write")
+        for handle in handles:
+            rec = self.allocator.validate_handle(handle, expected_state="ALLOCATED")
+            existing = rec.inflight_tickets.get(ticket_id)
+            if existing is not None and existing != access_kind:
+                raise ModelError("INVALID_ARGUMENT", f"conflicting inflight access_kind for ticket_id: {ticket_id}")
+        for handle in handles:
+            self.allocator._records[handle.page_id].inflight_tickets[ticket_id] = access_kind
+
+    def finish_inflight_access(
+        self,
+        handles: Sequence[PageHandleV1],
+        ticket_id: str,
+        fence: CompletionFence,
+    ) -> None:
+        self._require_open()
+        if not isinstance(ticket_id, str) or not ticket_id:
+            raise ModelError("INVALID_ARGUMENT", "ticket_id must be a nonempty string")
+        if fence.is_complete() is not True:
+            raise ModelError("EXECUTION_STATE_UNKNOWN", "inflight access fence is not complete")
+        for handle in handles:
+            rec = self.allocator.validate_handle(handle, expected_state="ALLOCATED")
+            if ticket_id not in rec.inflight_tickets:
+                raise ModelError("INVALID_ARGUMENT", f"unknown inflight ticket_id: {ticket_id}")
+        for handle in handles:
+            self.allocator._records[handle.page_id].inflight_tickets.pop(ticket_id, None)
 
     def detach_and_pending_free(
         self,

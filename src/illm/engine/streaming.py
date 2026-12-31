@@ -53,6 +53,16 @@ from illm.model.paged_attention import SUPPORTED_ATTENTION_BACKENDS
 from illm.model.spec import ModelError
 from illm.numerical_policy import NumericalExecutionPolicyV1, NumericalPolicyError
 from illm.observability.bus import EventBus, EventSink
+from illm.prefix_cache import (
+    CachePoolIdentityV1,
+    EvictionIntentV1,
+    EvictResult,
+    NoPrefixIndex,
+    PrefixKeyV1,
+    RadixPrefixIndex,
+    compute_prefix_reuse_counts,
+    resolve_prefix_namespace,
+)
 from illm.sampling import SamplingState, commit_sample, prepare_sample
 from illm.scheduler.continuous import (
     ChunkPolicyV1,
@@ -64,6 +74,9 @@ from illm.scheduler.continuous import (
     Scheduler,
     StepBudgetV1,
     SUPPORTED_DECODE_RESERVATION_POLICIES,
+    SUPPORTED_PREFIX_EVICTION_POLICIES,
+    SUPPORTED_PREFIX_INDEX_MODES,
+    SUPPORTED_PREFIX_TIEBREAK_POLICIES,
     SUPPORTED_PREFILL_MODES,
 )
 from illm.scheduler.preemption import (
@@ -172,6 +185,24 @@ class _BatchedRequestRuntime:
     announced_allocations: list[tuple[str, int, int]] = field(default_factory=list)
     announced_allocated_pages: int = 0
     announced_allocation_seq: int = 0
+    prefix_key: PrefixKeyV1 | None = None
+    matched_prefix_tokens: int = 0
+    reused_prefix_tokens: int = 0
+    forced_recompute_tokens: int = 0
+    locally_computed_prompt_tokens: int = 0
+    active_matched_prefix_tokens: int = 0
+    active_reusable_prefix_tokens: int = 0
+    active_forced_recompute_tokens: int = 0
+    active_locally_computed_tokens: int = 0
+    matched_extent_ids: tuple[str, ...] = ()
+    matched_opaque_path_ids: tuple[str, ...] = ()
+    matched_index_version: int = 0
+    lookup_generation: tuple[int, int] | None = None
+    lookup_invalidation_seq: int = 0
+    prefix_lookup_cpu_ns: int = 0
+    request_lease_id: str | None = None
+    acquired_extent_ids: tuple[str, ...] = ()
+    acquired_handles: tuple[PageHandleV1, ...] = ()
     queue_lock: Lock = field(default_factory=Lock)
     queue_cond: Condition = field(init=False)
     output_queue: deque[StreamChunk] = field(default_factory=deque)
@@ -247,9 +278,49 @@ class Engine:
                  chunk_size_tokens: int | None = None,
                  decode_reservation_policy: str = "one_token_per_eligible_decode_v1",
                  attention_backend: str = "mixed_reference_v1",
+                 prefix_index_mode: str | None = None,
+                 prefix_cache_eviction: str = "lru_leaf_v1",
+                 prefix_cache_max_pages: int | None = None,
+                 prefix_tiebreak: str | None = None,
+                 prefix_namespace: str = "engine-local-default",
+                 prefix_namespace_salt: str = "",
+                 require_explicit_prefix_namespace: bool = False,
                  enable_prefix_cache: bool = False) -> None:
-        if enable_prefix_cache is not False:
-            raise IllmError(ErrorCode.UNSUPPORTED, "prefix caching is not supported in v0.6 (prefix_capability_absent)")
+        if type(enable_prefix_cache) is not bool:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "enable_prefix_cache must be bool")
+        if prefix_index_mode is not None:
+            if prefix_index_mode not in SUPPORTED_PREFIX_INDEX_MODES:
+                raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_index_mode: {prefix_index_mode}")
+            if prefix_index_mode == "none" and enable_prefix_cache is True:
+                raise IllmError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "conflicting prefix_index_mode='none' and enable_prefix_cache=True",
+                )
+            eff_prefix_index_mode = prefix_index_mode
+        else:
+            eff_prefix_index_mode = "radix" if enable_prefix_cache else "none"
+        if prefix_cache_eviction not in SUPPORTED_PREFIX_EVICTION_POLICIES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_cache_eviction: {prefix_cache_eviction}")
+        if prefix_cache_max_pages is not None and (
+            type(prefix_cache_max_pages) is not int or prefix_cache_max_pages < 1
+        ):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "prefix_cache_max_pages must be a positive integer or None")
+        if prefix_tiebreak is not None and prefix_tiebreak not in SUPPORTED_PREFIX_TIEBREAK_POLICIES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_tiebreak: {prefix_tiebreak}")
+        eff_prefix_tiebreak = (
+            ("prefix_tiebreak_v1" if eff_prefix_index_mode == "radix" else "off")
+            if prefix_tiebreak is None
+            else prefix_tiebreak
+        )
+        if type(require_explicit_prefix_namespace) is not bool:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "require_explicit_prefix_namespace must be bool")
+        resolved_default_ns = resolve_prefix_namespace(
+            prefix_namespace,
+            require_explicit_namespace=False,
+            default_namespace="engine-local-default",
+        )
+        if not isinstance(prefix_namespace_salt, str):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "prefix_namespace_salt must be str")
         if prefill_mode not in SUPPORTED_PREFILL_MODES:
             raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefill_mode: {prefill_mode}")
         if decode_reservation_policy not in SUPPORTED_DECODE_RESERVATION_POLICIES:
@@ -309,6 +380,11 @@ class Engine:
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "max_prefill_tokens_per_step must be a positive integer or None")
 
         use_batching = batching_mode == "continuous_sync" or max_active_sequences > 1
+        if eff_prefix_index_mode == "radix" and (kv_mode != "paged" or not use_batching):
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                "prefix_index_mode='radix' strictly requires kv_mode='paged' and continuous batching",
+            )
         if prefill_mode == "chunked" and (kv_mode != "paged" or not use_batching):
             raise IllmError(
                 ErrorCode.UNSUPPORTED,
@@ -389,6 +465,10 @@ class Engine:
                     prefill_mode=prefill_mode,
                     chunk_size_tokens=eff_chunk_size_tokens,
                     decode_reservation_policy=decode_reservation_policy,
+                    prefix_index_mode=eff_prefix_index_mode,
+                    prefix_tiebreak=eff_prefix_tiebreak if eff_prefix_index_mode == "radix" else "off",
+                    prefix_eviction_policy=prefix_cache_eviction if eff_prefix_index_mode == "radix" else "none",
+                    prefix_cache_max_pages=prefix_cache_max_pages if eff_prefix_index_mode == "radix" else None,
                 )
                 if kv_mode == "paged":
                     assert eff_page_size is not None
@@ -481,6 +561,34 @@ class Engine:
         self._capacity = capacity
         self._page_size_tokens: int | None = self._memory_plan.page_size_tokens if isinstance(self._memory_plan, MemoryPlan) else None
         self._max_kv_pages: int | None = self._memory_plan.max_kv_pages if isinstance(self._memory_plan, MemoryPlan) else None
+        eff_prefix_max_pages: int | None = None
+        if eff_prefix_index_mode == "radix":
+            assert self._max_kv_pages is not None
+            eff_prefix_max_pages = self._max_kv_pages if prefix_cache_max_pages is None else prefix_cache_max_pages
+            if eff_prefix_max_pages > self._max_kv_pages:
+                raise IllmError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "prefix_cache_max_pages cannot exceed max_kv_pages",
+                )
+        elif prefix_cache_max_pages is not None and self._max_kv_pages is not None and prefix_cache_max_pages > self._max_kv_pages:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "prefix_cache_max_pages cannot exceed max_kv_pages",
+            )
+        self._prefix_index_mode = eff_prefix_index_mode
+        self._prefix_cache_eviction = prefix_cache_eviction
+        self._prefix_cache_max_pages = eff_prefix_max_pages
+        self._prefix_tiebreak = eff_prefix_tiebreak if eff_prefix_index_mode == "radix" else "off"
+        self._prefix_namespace = resolved_default_ns
+        self._prefix_namespace_salt = prefix_namespace_salt
+        self._require_explicit_prefix_namespace = require_explicit_prefix_namespace
+        self._prefix_hits = 0
+        self._prefix_misses = 0
+        self._prefix_evictions = 0
+        self._prefix_stale_aborts = 0
+        self._prefix_drain_clean = True
+        self._prefix_drain_latched = False
+        self._tx_seq = 0
         self._poison_free_slots = poison_free_slots
         self._gate = Lock()
         self._state_lock = RLock()
@@ -521,6 +629,13 @@ class Engine:
         self._schedule_request_summaries: dict[str, dict[str, Any]] = {}
         self._stop_scheduler = False
         self._scheduler_thread: Thread | None = None
+        self._prefix_index: NoPrefixIndex | RadixPrefixIndex = NoPrefixIndex(
+            page_size_tokens=self._page_size_tokens or 1
+        )
+        self._pool_identity: CachePoolIdentityV1 | None = None
+        self._default_input_template_digest = sha256_json(
+            {"tokenizer": self._loaded.tokenizer.to_dict(), "normalization": "v07-default-v1"}
+        )
         if use_batching:
             if kv_mode == "paged":
                 assert self._page_size_tokens is not None and self._max_kv_pages is not None
@@ -531,6 +646,78 @@ class Engine:
                     num_pages=self._max_kv_pages,
                 )
                 self._paged_store = PagedKVStore(paged_layout, poison_free_slots=poison_free_slots)
+                if self._prefix_index_mode == "radix":
+                    assert self._prefix_cache_max_pages is not None
+                    if self._step_budget is not None:
+                        self._step_budget = StepBudgetV1(
+                            max_step_tokens=self._step_budget.max_step_tokens,
+                            max_prefill_tokens_per_step=self._step_budget.max_prefill_tokens_per_step,
+                            max_active_sequences=self._step_budget.max_active_sequences,
+                            decode_protection=self._step_budget.decode_protection,
+                            aging_threshold_steps=self._step_budget.aging_threshold_steps,
+                            scheduler_policy=self._step_budget.scheduler_policy,
+                            preemption_mode=self._step_budget.preemption_mode,
+                            max_preemptions_per_request=self._step_budget.max_preemptions_per_request,
+                            min_residency_steps=self._step_budget.min_residency_steps,
+                            victim_policy=self._step_budget.victim_policy,
+                            prefill_mode=self._step_budget.prefill_mode,
+                            chunk_size_tokens=self._step_budget.chunk_size_tokens,
+                            decode_reservation_policy=self._step_budget.decode_reservation_policy,
+                            prefix_index_mode="radix",
+                            prefix_tiebreak=self._prefix_tiebreak,
+                            prefix_eviction_policy=self._prefix_cache_eviction,
+                            prefix_cache_max_pages=self._prefix_cache_max_pages,
+                        )
+                    self._prefix_index = RadixPrefixIndex(
+                        page_size_tokens=self._page_size_tokens,
+                        max_pages=self._prefix_cache_max_pages,
+                        store=self._paged_store,
+                    )
+                    spec = self._loaded.spec
+                    sw_contract_digest = sha256_json(
+                        {
+                            "schema_version": 1,
+                            "architecture": spec.architecture,
+                            "activation": spec.activation,
+                            "qkv_bias": spec.qkv_bias,
+                            "attention_output_bias": spec.attention_output_bias,
+                            "mlp_bias": spec.mlp_bias,
+                            "weight_layout_id": spec.weight_layout_id,
+                            "autocast": False,
+                            "tf32_matmul": False,
+                            "tf32_cudnn": False,
+                        }
+                    )
+                    kv_layout_digest = sha256_json(
+                        {
+                            "layout_id": paged_layout.layout_id,
+                            "page_size_tokens": paged_layout.page_size_tokens,
+                            "num_layers": paged_layout.num_layers,
+                            "num_kv_heads": paged_layout.num_kv_heads,
+                            "head_dim": paged_layout.head_dim,
+                            "dtype": paged_layout.dtype,
+                        }
+                    )
+                    rope_digest = sha256_json(
+                        {
+                            "rope_theta": spec.rope_theta,
+                            "rope_scaling": spec.rope_scaling,
+                            "max_position_embeddings": spec.max_position_embeddings,
+                            "head_dim": spec.head_dim,
+                        }
+                    )
+                    self._pool_identity = CachePoolIdentityV1(
+                        software_numerical_contract_digest=sw_contract_digest,
+                        model_spec_id=spec.spec_id,
+                        weights_digest=self._loaded.weight_manifest["weights_digest"],
+                        load_manifest_digest=self._loaded.weight_manifest["manifest_digest"],
+                        runtime_dtype=spec.runtime_dtype,
+                        kv_layout_id=paged_layout.layout_id,
+                        kv_layout_digest=kv_layout_digest,
+                        rope_position_config_digest=rope_digest,
+                        attention_backend_contract=self._attention_backend,
+                        adapter_identity="none",
+                    )
                 incremental = IncrementalDecoder(self._loaded.reference, paged_layout)
                 self._batched_executor = BatchedEagerExecutor(self._loaded, self._paged_store, incremental)
             else:
@@ -671,12 +858,476 @@ class Engine:
         with self._state_lock:
             return tuple(self._schedule_plans)
 
+    @property
+    def prefix_cache_status(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            if self._prefix_index_mode == "none":
+                return None
+            assert isinstance(self._prefix_index, RadixPrefixIndex)
+            return {
+                "mode": self._prefix_index_mode,
+                "index_version": self._prefix_index.index_version,
+                "cached_pages": self._prefix_index.cached_pages,
+                "max_pages": self._prefix_cache_max_pages,
+                "eviction_policy": self._prefix_cache_eviction,
+                "hits": self._prefix_hits,
+                "misses": self._prefix_misses,
+                "evictions": self._prefix_evictions,
+                "stale_aborts": self._prefix_stale_aborts,
+                "drain_clean": self._prefix_drain_clean,
+            }
+
+    def _next_tx_id(self, prefix: str) -> str:
+        self._tx_seq += 1
+        return f"{prefix}-{self._tx_seq}"
+
+    def _extent_ownership(self, handles: Sequence[PageHandleV1]) -> dict[str, Any]:
+        assert self._paged_store is not None
+        if not handles:
+            return {
+                "request_lease_count": 0,
+                "inflight_reader_writer_count": 0,
+                "cache_indexed": False,
+                "cache_owner": None,
+            }
+        lease_reqs: set[str] = set()
+        ticket_ids: set[str] = set()
+        all_indexed = True
+        owner: str | None = self._paged_store.allocator._records[handles[0].page_id].cache_owner
+        for h in handles:
+            rec = self._paged_store.allocator._records[h.page_id]
+            lease_reqs.update(rec.request_leases.keys())
+            ticket_ids.update(rec.inflight_tickets.keys())
+            if not rec.cache_indexed:
+                all_indexed = False
+            if rec.cache_owner != owner:
+                owner = None
+        return {
+            "request_lease_count": len(lease_reqs),
+            "inflight_reader_writer_count": len(ticket_ids),
+            "cache_indexed": all_indexed,
+            "cache_owner": owner,
+        }
+
+    def _snapshot_cached_leases_for_table(
+        self, rid: str
+    ) -> list[tuple[str, str, tuple[PageHandleV1, ...], dict[str, Any]]]:
+        if self._prefix_index_mode != "radix" or self._paged_store is None:
+            return []
+        if rid not in self._paged_store._tables:
+            return []
+        table = self._paged_store.table_for(rid)
+        by_extent: dict[str, tuple[str, list[PageHandleV1]]] = {}
+        for h in table.pages:
+            rec = self._paged_store.allocator._records[h.page_id]
+            if rec.cache_owner is not None and rid in rec.request_leases:
+                ext_id = rec.cache_owner.removeprefix("extent:")
+                lease_id = rec.request_leases[rid]
+                if ext_id not in by_extent:
+                    by_extent[ext_id] = (lease_id, [])
+                by_extent[ext_id][1].append(h)
+        snapshots: list[tuple[str, str, tuple[PageHandleV1, ...], dict[str, Any]]] = []
+        for ext_id, (lease_id, ext_handles) in by_extent.items():
+            h_tuple = tuple(ext_handles)
+            snapshots.append((ext_id, lease_id, h_tuple, self._extent_ownership(h_tuple)))
+        return snapshots
+
+    def _emit_lease_released_events(
+        self,
+        rid: str,
+        snapshots: Sequence[tuple[str, str, tuple[PageHandleV1, ...], dict[str, Any]]],
+        *,
+        telemetry: str,
+    ) -> None:
+        if not snapshots or self._prefix_index_mode != "radix" or self._paged_store is None:
+            return
+        tx_id = self._next_tx_id("tx-rel")
+        cur_ver = self._prefix_index.index_version
+        for ext_id, lease_id, ext_handles, ownership_before in snapshots:
+            ownership_after = self._extent_ownership(ext_handles)
+            self._emit_batched_event(
+                BK.KV_REQUEST_LEASE_RELEASED,
+                {
+                    "transaction_id": tx_id,
+                    "request_id": rid,
+                    "request_lease_id": lease_id,
+                    "extent_id": ext_id,
+                    "expected_index_version": cur_ver,
+                    "actual_index_version": cur_ver,
+                    "handles": [h.to_dict() for h in ext_handles],
+                    "ownership_before": ownership_before,
+                    "ownership_after": ownership_after,
+                },
+                telemetry=telemetry,
+            )
+
+    def _emit_kv_snapshot(self, *, step_id: int) -> None:
+        if self._prefix_index_mode != "radix" or self._paged_store is None or self._unhealthy:
+            return
+        assert isinstance(self._prefix_index, RadixPrefixIndex)
+        snap = self._prefix_index.snapshot()
+        alloc = self._paged_store.allocator
+        self._emit_batched_event(
+            BK.KV_SNAPSHOT,
+            {
+                "step_id": step_id,
+                "index_version": snap.index_version,
+                "free_pages": alloc.free_pages,
+                "allocated_pages": alloc.allocated_pages,
+                "pending_free_pages": alloc.pending_free_pages,
+                "cached_pages": snap.cached_pages,
+                "extents": [ext.to_dict() for ext in snap.extents],
+            },
+        )
+
+    def _execute_evict_leaf(
+        self,
+        intent: EvictionIntentV1,
+        *,
+        eviction_reason: str,
+    ) -> EvictResult:
+        assert isinstance(self._prefix_index, RadixPrefixIndex) and self._paged_store is not None
+        res = self._prefix_index.evict_leaf(intent, self._paged_store)
+        if not res.evicted:
+            return res
+        assert res.ownership_before is not None and res.ownership_after is not None
+        tx_id = self._next_tx_id("tx-evict")
+        handles_dicts = [h.to_dict() for h in res.handles]
+        stage2_after = {**res.ownership_before, "cache_indexed": False}
+        stage3_after = {**stage2_after, "cache_owner": None}
+        new_handles_dicts = [
+            PageHandleV1(h.allocator_instance_id, h.page_id, new_ep).to_dict()
+            for h, new_ep in zip(res.handles, res.new_epochs)
+        ]
+        self._emit_batched_event(
+            BK.KV_INDEX_ENTRY_REMOVED,
+            {
+                "transaction_id": tx_id,
+                "extent_id": res.extent_id,
+                "opaque_path_id": res.opaque_path_id,
+                "eviction_reason": eviction_reason,
+                "lru_seq": intent.lru_seq,
+                "expected_index_version": res.index_version_before,
+                "actual_index_version": res.index_version_after,
+                "handles": handles_dicts,
+                "ownership_before": res.ownership_before,
+                "ownership_after": stage2_after,
+            },
+        )
+        self._emit_batched_event(
+            BK.KV_CACHE_OWNER_CLEARED,
+            {
+                "transaction_id": tx_id,
+                "extent_id": res.extent_id,
+                "previous_cache_owner": intent.expected_cache_owner,
+                "expected_index_version": res.index_version_after,
+                "actual_index_version": res.index_version_after,
+                "handles": handles_dicts,
+                "ownership_before": stage2_after,
+                "ownership_after": stage3_after,
+            },
+        )
+        self._emit_batched_event(
+            BK.KV_PAGE_EVICTED,
+            {
+                "transaction_id": tx_id,
+                "extent_id": res.extent_id,
+                "old_epochs": list(res.old_epochs),
+                "new_epochs": list(res.new_epochs),
+                "fence_completed": True,
+                "expected_index_version": res.index_version_after,
+                "actual_index_version": res.index_version_after,
+                "handles": new_handles_dicts,
+                "ownership_before": stage3_after,
+                "ownership_after": res.ownership_after,
+            },
+        )
+        self._prefix_evictions += 1
+        return res
+
+    def _maybe_publish_prefix_pages(self, rt: _BatchedRequestRuntime) -> None:
+        if (
+            self._prefix_index_mode != "radix"
+            or self._prefix_drain_latched
+            or self._paged_store is None
+            or self._page_size_tokens is None
+            or self._prefix_cache_max_pages is None
+            or rt.prefix_key is None
+            or not rt.paged_registered
+        ):
+            return
+        assert isinstance(self._prefix_index, RadixPrefixIndex)
+        rid = rt.request.request_id
+        page_size = self._page_size_tokens
+        aligned_tokens = (rt.committed_context_tokens // page_size) * page_size
+        num_aligned_pages = aligned_tokens // page_size
+        if num_aligned_pages < 1:
+            return
+        table = self._paged_store.table_for(rid)
+        if len(table.pages) < num_aligned_pages or len(table.committed_token_ids) < aligned_tokens:
+            return
+        handles = table.pages[:num_aligned_pages]
+        if all(
+            self._paged_store.allocator._records[h.page_id].cache_indexed
+            and self._paged_store.allocator._records[h.page_id].cache_owner is not None
+            for h in handles
+        ):
+            return
+        full_key = PrefixKeyV1(
+            pool_identity_digest=rt.prefix_key.pool_identity_digest,
+            tokenizer_revision=rt.prefix_key.tokenizer_revision,
+            input_template_digest=rt.prefix_key.input_template_digest,
+            namespace=rt.prefix_key.namespace,
+            token_ids=table.committed_token_ids[:aligned_tokens],
+            namespace_salt=rt.prefix_key.namespace_salt,
+            schema_version=rt.prefix_key.schema_version,
+        )
+        snap = self._prefix_index.snapshot()
+        match_res = self._prefix_index.match(full_key, snap)
+        already_indexed_pages = match_res.matched_tokens // page_size
+        needed_new_pages = num_aligned_pages - already_indexed_pages
+        if needed_new_pages <= 0:
+            return
+        if self._prefix_index.cached_pages + needed_new_pages > self._prefix_cache_max_pages:
+            if self._prefix_cache_eviction == "lru_leaf_v1":
+                while self._prefix_index.cached_pages + needed_new_pages > self._prefix_cache_max_pages:
+                    cur_snap = self._prefix_index.snapshot()
+                    intents = self._prefix_index.select_evictions(
+                        cur_snap,
+                        required_pages=1,
+                        reason="INSERT_CAPACITY_EVICTION",
+                    )
+                    if not intents:
+                        break
+                    ev_res = self._execute_evict_leaf(intents[0], eviction_reason="lru_leaf_v1")
+                    if not ev_res.evicted:
+                        break
+            if self._prefix_index.cached_pages + needed_new_pages > self._prefix_cache_max_pages:
+                return
+        outcome = self._prefix_index.insert_prefix(full_key, handles, self._paged_store)
+        if outcome.status == "INSERTED":
+            assert outcome.extent_id is not None and outcome.opaque_path_id is not None
+            assert outcome.ownership_before is not None and outcome.ownership_after is not None
+            tx_id = self._next_tx_id("tx-ins")
+            self._emit_batched_event(
+                BK.KV_PREFIX_INSERTED,
+                {
+                    "transaction_id": tx_id,
+                    "extent_id": outcome.extent_id,
+                    "opaque_path_id": outcome.opaque_path_id,
+                    "prefix_key_digest": full_key.key_digest,
+                    "opaque_namespace": full_key.opaque_namespace,
+                    "page_count": outcome.inserted_pages,
+                    "expected_index_version": outcome.index_version_before,
+                    "actual_index_version": outcome.index_version_after,
+                    "handles": [h.to_dict() for h in outcome.handles],
+                    "ownership_before": outcome.ownership_before,
+                    "ownership_after": outcome.ownership_after,
+                },
+                telemetry=rt.request.telemetry,
+            )
+
+    def _run_prefix_lookup_if_needed(
+        self,
+        rt: _BatchedRequestRuntime,
+        prefix_snap: Any,
+        *,
+        is_preempted: bool,
+    ) -> None:
+        if self._prefix_index_mode != "radix" or self._page_size_tokens is None or rt.outcome is not None:
+            return
+        cur_gen = (rt.request_generation, rt.lookup_invalidation_seq)
+        if rt.lookup_generation == cur_gen:
+            return
+        assert rt.prefix_key is not None
+        assert isinstance(self._prefix_index, RadixPrefixIndex)
+        rid = rt.request.request_id
+        full_history = (*rt.input_ids, *rt.output) if is_preempted else rt.input_ids
+        lookup_key = PrefixKeyV1(
+            pool_identity_digest=rt.prefix_key.pool_identity_digest,
+            tokenizer_revision=rt.prefix_key.tokenizer_revision,
+            input_template_digest=rt.prefix_key.input_template_digest,
+            namespace=rt.prefix_key.namespace,
+            token_ids=full_history,
+            namespace_salt=rt.prefix_key.namespace_salt,
+            schema_version=rt.prefix_key.schema_version,
+        )
+        t0 = perf_counter_ns()
+        match_res = self._prefix_index.match(lookup_key, prefix_snap)
+        lookup_ns = perf_counter_ns() - t0
+        counts = compute_prefix_reuse_counts(
+            len(full_history),
+            match_res.matched_tokens,
+            self._page_size_tokens,
+            is_generation=True,
+        )
+        rt.active_matched_prefix_tokens = counts.matched_tokens
+        rt.active_reusable_prefix_tokens = counts.reused_tokens
+        rt.active_forced_recompute_tokens = counts.forced_recompute_tokens
+        rt.active_locally_computed_tokens = counts.locally_computed_tokens
+        if not is_preempted:
+            rt.matched_prefix_tokens = counts.matched_tokens
+            rt.reused_prefix_tokens = counts.reused_tokens
+            rt.forced_recompute_tokens = counts.forced_recompute_tokens
+            rt.locally_computed_prompt_tokens = counts.locally_computed_tokens
+        rt.matched_extent_ids = match_res.matched_extent_ids
+        rt.matched_opaque_path_ids = match_res.opaque_path_ids
+        rt.matched_index_version = match_res.expected_index_version
+        rt.prefix_lookup_cpu_ns += lookup_ns
+        rt.lookup_generation = cur_gen
+        if counts.reused_tokens > 0:
+            self._prefix_hits += 1
+        else:
+            self._prefix_misses += 1
+        if not is_preempted and rid in self._schedule_request_summaries:
+            self._schedule_request_summaries[rid].update(
+                {
+                    "matched_prefix_tokens": counts.matched_tokens,
+                    "reused_prefix_tokens": counts.reused_tokens,
+                    "forced_recompute_tokens": counts.forced_recompute_tokens,
+                    "locally_computed_prompt_tokens": counts.locally_computed_tokens,
+                    "opaque_namespace": match_res.opaque_namespace,
+                    "prefix_key_digest": lookup_key.key_digest,
+                }
+            )
+        self._emit_batched_event(
+            BK.KV_PREFIX_LOOKUP,
+            {
+                "request_id": rid,
+                "matched_prefix_tokens": counts.matched_tokens,
+                "reused_prefix_tokens": counts.reused_tokens,
+                "forced_recompute_tokens": counts.forced_recompute_tokens,
+                "locally_computed_prompt_tokens": counts.locally_computed_tokens,
+                "prefix_key_digest": lookup_key.key_digest,
+                "index_version": match_res.expected_index_version,
+                "opaque_namespace": match_res.opaque_namespace,
+                "opaque_path_ids": list(match_res.opaque_path_ids),
+                "extent_ids": list(match_res.matched_extent_ids),
+                "duration_ns": lookup_ns,
+            },
+            telemetry=rt.request.telemetry,
+        )
+
+    def drain_prefix_cache(self, *, wait: bool = False) -> dict[str, Any]:
+        """Drain all cached prefix extents via iterative LRU leaf eviction."""
+        if type(wait) is not bool:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "drain_prefix_cache wait must be bool")
+        with self._state_lock:
+            if self._prefix_index_mode == "none":
+                return {
+                    "mode": "none",
+                    "drained": True,
+                    "evicted_extents": 0,
+                    "evicted_pages": 0,
+                    "index_entries": 0,
+                    "cached_pages": 0,
+                    "cache_owners": 0,
+                    "request_leases": 0,
+                    "inflight_accesses": 0,
+                    "free_pages": self._paged_store.allocator.free_pages if self._paged_store is not None else 0,
+                }
+            self._prefix_drain_latched = True
+            if wait:
+                while (
+                    not self._unhealthy
+                    and (self._waiting or self._preempted or self._active_batch)
+                ):
+                    self._wakeup_cond.wait(timeout=0.05)
+            if self._unhealthy or self._paged_store is None or self._paged_store._closed:
+                self._prefix_drain_clean = False
+                raise IllmError(
+                    ErrorCode.ENGINE_UNHEALTHY,
+                    "cannot drain prefix cache on unhealthy or closed engine",
+                )
+            assert isinstance(self._prefix_index, RadixPrefixIndex)
+            evicted_extents = 0
+            evicted_pages = 0
+            while True:
+                snap = self._prefix_index.snapshot()
+                if not snap.extents:
+                    break
+                intents = self._prefix_index.select_evictions(
+                    snap,
+                    required_pages=max(1, snap.cached_pages),
+                    reason="DRAIN_PREFIX_CACHE",
+                )
+                if not intents:
+                    self._prefix_drain_clean = False
+                    self._unhealthy = True
+                    raise IllmError(
+                        ErrorCode.ENGINE_UNHEALTHY,
+                        "cannot drain prefix cache while active request leases or inflight accesses exist",
+                        {
+                            "remaining_extents": len(snap.extents),
+                            "cached_pages": snap.cached_pages,
+                        },
+                    )
+                ev_res = self._execute_evict_leaf(intents[0], eviction_reason="drain_prefix_cache")
+                if not ev_res.evicted:
+                    self._prefix_drain_clean = False
+                    self._unhealthy = True
+                    raise IllmError(
+                        ErrorCode.ENGINE_UNHEALTHY,
+                        f"prefix cache drain failed during leaf eviction: {ev_res.reason}",
+                    )
+                evicted_extents += 1
+                evicted_pages += len(ev_res.handles)
+                self._snapshot_version += 1
+            self._paged_store.allocator.reclaim_completed()
+            final_snap = self._prefix_index.snapshot()
+            alloc = self._paged_store.allocator
+            active_leases = sum(len(rec.request_leases) for rec in alloc._records)
+            active_inflight = sum(len(rec.inflight_tickets) for rec in alloc._records)
+            active_owners = sum(1 for rec in alloc._records if rec.cache_owner is not None)
+            self._emit_kv_snapshot(step_id=self._step_id)
+            self._prefix_drain_clean = (
+                len(final_snap.extents) == 0
+                and final_snap.cached_pages == 0
+                and active_leases == 0
+                and active_inflight == 0
+                and active_owners == 0
+            )
+            if not self._prefix_drain_clean:
+                self._unhealthy = True
+                raise IllmError(ErrorCode.ENGINE_UNHEALTHY, "prefix cache drain audit failed")
+            return {
+                "mode": "radix",
+                "drained": True,
+                "evicted_extents": evicted_extents,
+                "evicted_pages": evicted_pages,
+                "index_entries": 0,
+                "cached_pages": 0,
+                "cache_owners": 0,
+                "request_leases": 0,
+                "inflight_accesses": 0,
+                "index_version": final_snap.index_version,
+                "free_pages": alloc.free_pages,
+                "num_pages": alloc.num_pages,
+            }
+
     def export_schedule_capture(self, path: Path | str) -> dict[str, Any]:
         """Export an R0 metadata-only ScheduleCaptureBundle for this batched engine."""
         if not self._use_batching:
             raise IllmError(ErrorCode.UNSUPPORTED, "export_schedule_capture requires continuous batching mode")
         with self._state_lock:
-            session = ScheduleCaptureSession(Path(path), self._identity, self._chunk_policy_dict)
+            prefix_absent = self._prefix_index_mode == "none"
+            prefix_policy = (
+                None
+                if prefix_absent
+                else {
+                    "prefix_index_mode": self._prefix_index_mode,
+                    "prefix_cache_eviction": self._prefix_cache_eviction,
+                    "prefix_cache_max_pages": self._prefix_cache_max_pages,
+                    "prefix_tiebreak": self._prefix_tiebreak,
+                }
+            )
+            session = ScheduleCaptureSession(
+                Path(path),
+                self._identity,
+                self._chunk_policy_dict,
+                prefix_capability_absent=prefix_absent,
+                prefix_cache_policy=prefix_policy,
+            )
             for event in self._batched_events:
                 session.record_event(event)
             for record in self._schedule_records:
@@ -1441,6 +2092,32 @@ class Engine:
                                 "max_kv_pages": self._max_kv_pages,
                             },
                         )
+                prefix_key: PrefixKeyV1 | None = None
+                if self._prefix_index_mode == "radix":
+                    assert self._pool_identity is not None
+                    ns = resolve_prefix_namespace(
+                        request.prefix_namespace,
+                        require_explicit_namespace=self._require_explicit_prefix_namespace,
+                        default_namespace=self._prefix_namespace,
+                    )
+                    salt = (
+                        request.prefix_namespace_salt
+                        if request.prefix_namespace_salt is not None
+                        else self._prefix_namespace_salt
+                    )
+                    tmpl_digest = (
+                        request.input_template_digest
+                        if request.input_template_digest is not None
+                        else self._default_input_template_digest
+                    )
+                    prefix_key = PrefixKeyV1(
+                        pool_identity_digest=self._pool_identity.digest,
+                        tokenizer_revision=self._loaded.tokenizer.revision,
+                        input_template_digest=tmpl_digest,
+                        namespace=ns,
+                        token_ids=input_ids,
+                        namespace_salt=salt,
+                    )
                 existed_capture_dir = request.capture.exists() if request.capture is not None else False
                 if request.capture is not None:
                     try:
@@ -1501,8 +2178,10 @@ class Engine:
                     max_stream_queue_chunks=self._max_stream_queue_chunks,
                     frozen_prefill_mode=self._prefill_mode,
                     frozen_chunk_size_tokens=self._chunk_size_tokens,
+                    prefix_key=prefix_key,
+                    locally_computed_prompt_tokens=len(input_ids),
                 )
-                self._schedule_request_summaries[request.request_id] = {
+                req_summary: dict[str, Any] = {
                     "request_id": request.request_id,
                     "total_prefill_tokens": len(input_ids),
                     "committed_context_tokens": 0,
@@ -1511,6 +2190,18 @@ class Engine:
                     "prefill_chunk_tokens": [],
                     "outcome": None,
                 }
+                if self._prefix_index_mode == "radix" and prefix_key is not None:
+                    req_summary.update(
+                        {
+                            "matched_prefix_tokens": 0,
+                            "reused_prefix_tokens": 0,
+                            "forced_recompute_tokens": 0,
+                            "locally_computed_prompt_tokens": len(input_ids),
+                            "opaque_namespace": prefix_key.opaque_namespace,
+                            "prefix_key_digest": prefix_key.key_digest,
+                        }
+                    )
+                self._schedule_request_summaries[request.request_id] = req_summary
                 self._emit_batched_for_request(
                     runtime, K.REQUEST_TOKENIZED, {"started_ns": started, "ended_ns": ended, "input_tokens": len(input_ids)}
                 )
@@ -1585,6 +2276,12 @@ class Engine:
                 runtime.accepted_ns,
                 self.numerical_policy,
                 self._execution_binding,
+                prefix_index_mode="radix" if self._prefix_index_mode == "radix" else None,
+                opaque_namespace=(
+                    runtime.prefix_key.opaque_namespace
+                    if self._prefix_index_mode == "radix" and runtime.prefix_key is not None
+                    else None
+                ),
             )
             while True:
                 chunk_or_terminal: StreamChunk | None = None
@@ -1714,6 +2411,59 @@ class Engine:
             except Exception:
                 pass
         status = self.resource_status
+        timings_dict: dict[str, Any] = {
+            "clock_domain": "host.perf_counter_ns",
+            "accepted_ns": runtime.accepted_ns,
+            "token_ready_ns": list(runtime.token_ready_ns),
+            "terminal_ready_ns": terminal_ready_ns,
+            "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
+            "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
+            "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
+            "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
+            "telemetry": runtime.request.telemetry,
+            "evidence_kind": "measured",
+            "preemption_count": runtime.preemption_count,
+            "recomputed_prompt_tokens": runtime.recomputed_prompt_tokens,
+            "request_generation": runtime.request_generation,
+            "prefill_mode": runtime.frozen_prefill_mode,
+            "chunk_size_tokens": runtime.frozen_chunk_size_tokens,
+            "prefill_chunks": (
+                runtime.prefill_chunks_committed
+                if runtime.frozen_prefill_mode == "chunked"
+                else (1 if runtime.kv_valid_tokens >= len(runtime.input_ids) else 0)
+            ),
+            "computed_prompt_tokens": (
+                sum(runtime.prefill_chunk_tokens)
+                if runtime.frozen_prefill_mode == "chunked"
+                else (
+                    runtime.locally_computed_prompt_tokens
+                    if runtime.kv_valid_tokens >= len(runtime.input_ids)
+                    else 0
+                )
+            ),
+            "recompute_chunks": runtime.recompute_chunks_committed,
+            "prefill_chunk_tokens": (
+                list(runtime.prefill_chunk_tokens)
+                if runtime.frozen_prefill_mode == "chunked"
+                else (
+                    [runtime.locally_computed_prompt_tokens]
+                    if runtime.kv_valid_tokens >= len(runtime.input_ids)
+                    else []
+                )
+            ),
+        }
+        if self._prefix_index_mode == "radix":
+            timings_dict.update(
+                {
+                    "prefix_index_mode": "radix",
+                    "opaque_namespace": runtime.prefix_key.opaque_namespace if runtime.prefix_key is not None else None,
+                    "matched_prefix_tokens": runtime.matched_prefix_tokens,
+                    "reused_prefix_tokens": runtime.reused_prefix_tokens,
+                    "forced_recompute_tokens": runtime.forced_recompute_tokens,
+                    "locally_computed_prompt_tokens": runtime.locally_computed_prompt_tokens,
+                    "prefix_lookup_cpu_ns": runtime.prefix_lookup_cpu_ns,
+                }
+            )
         result = GenerationResult(
             runtime.request.request_id,
             runtime.input_ids,
@@ -1735,39 +2485,7 @@ class Engine:
             tuple(runtime.query_tokens),
             tuple(runtime.valid_counts),
             status,
-            {
-                "clock_domain": "host.perf_counter_ns",
-                "accepted_ns": runtime.accepted_ns,
-                "token_ready_ns": list(runtime.token_ready_ns),
-                "terminal_ready_ns": terminal_ready_ns,
-                "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
-                "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
-                "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
-                "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
-                "telemetry": runtime.request.telemetry,
-                "evidence_kind": "measured",
-                "preemption_count": runtime.preemption_count,
-                "recomputed_prompt_tokens": runtime.recomputed_prompt_tokens,
-                "request_generation": runtime.request_generation,
-                "prefill_mode": runtime.frozen_prefill_mode,
-                "chunk_size_tokens": runtime.frozen_chunk_size_tokens,
-                "prefill_chunks": (
-                    runtime.prefill_chunks_committed
-                    if runtime.frozen_prefill_mode == "chunked"
-                    else (1 if runtime.kv_valid_tokens >= len(runtime.input_ids) else 0)
-                ),
-                "computed_prompt_tokens": (
-                    sum(runtime.prefill_chunk_tokens)
-                    if runtime.frozen_prefill_mode == "chunked"
-                    else (len(runtime.input_ids) if runtime.kv_valid_tokens >= len(runtime.input_ids) else 0)
-                ),
-                "recompute_chunks": runtime.recompute_chunks_committed,
-                "prefill_chunk_tokens": (
-                    list(runtime.prefill_chunk_tokens)
-                    if runtime.frozen_prefill_mode == "chunked"
-                    else ([len(runtime.input_ids)] if runtime.kv_valid_tokens >= len(runtime.input_ids) else [])
-                ),
-            },
+            timings_dict,
             manifest_digest,
             runtime.capture_error,
             len(runtime.events),
@@ -1775,7 +2493,7 @@ class Engine:
             self._execution_binding,
             None,
         )
-        self._schedule_request_summaries[runtime.request.request_id] = {
+        req_summary_out: dict[str, Any] = {
             "request_id": runtime.request.request_id,
             "total_prefill_tokens": len(runtime.input_ids),
             "committed_context_tokens": runtime.committed_context_tokens,
@@ -1784,6 +2502,18 @@ class Engine:
             "prefill_chunk_tokens": list(result.timings["prefill_chunk_tokens"]),
             "outcome": runtime.outcome,
         }
+        if self._prefix_index_mode == "radix":
+            req_summary_out.update(
+                {
+                    "matched_prefix_tokens": runtime.matched_prefix_tokens,
+                    "reused_prefix_tokens": runtime.reused_prefix_tokens,
+                    "forced_recompute_tokens": runtime.forced_recompute_tokens,
+                    "locally_computed_prompt_tokens": runtime.locally_computed_prompt_tokens,
+                    "opaque_namespace": runtime.prefix_key.opaque_namespace if runtime.prefix_key is not None else None,
+                    "prefix_key_digest": runtime.prefix_key.key_digest if runtime.prefix_key is not None else None,
+                }
+            )
+        self._schedule_request_summaries[runtime.request.request_id] = req_summary_out
         runtime.result = result
         self._last_result = result
         self._last_events = tuple(runtime.events)
@@ -1803,10 +2533,16 @@ class Engine:
     def _release_batched_slot(self, runtime: _BatchedRequestRuntime) -> None:
         if self._paged_store is not None:
             if runtime.paged_registered:
-                detached = self._paged_store.release_request(runtime.request.request_id, ImmediateFence())
+                rid = runtime.request.request_id
+                lease_snapshots = self._snapshot_cached_leases_for_table(rid)
+                detached = self._paged_store.release_request(rid, ImmediateFence())
                 runtime.paged_registered = False
+                runtime.request_lease_id = None
+                runtime.acquired_handles = ()
+                runtime.acquired_extent_ids = ()
                 slot_id = runtime.slot_id if runtime.slot_id is not None else 0
                 runtime.slot_id = None
+                self._emit_lease_released_events(rid, lease_snapshots, telemetry=runtime.request.telemetry)
                 released_bytes = len(detached) * self._paged_store.layout.bytes_per_page
                 if runtime.announced_allocations:
                     for alloc_id, _seg_pages, seg_bytes in runtime.announced_allocations:
@@ -1939,6 +2675,18 @@ class Engine:
             if rt.outcome is not None or rt.phase == "CANCEL_PENDING":
                 return "INELIGIBLE"
             table = self._paged_store.table_for(request_id)
+            if self._prefix_index_mode == "radix":
+                private_handles = tuple(
+                    h
+                    for h in table.pages
+                    if (
+                        self._paged_store.allocator._records[h.page_id].cache_owner is None
+                        and not self._paged_store.allocator._records[h.page_id].cache_indexed
+                        and len(self._paged_store.allocator._records[h.page_id].request_leases) == 1
+                    )
+                )
+            else:
+                private_handles = table.pages
             policy = PreemptionPolicy(
                 policy_version=self._victim_policy,
                 max_preemptions_per_request=self._max_preemptions_per_request,
@@ -1951,12 +2699,12 @@ class Engine:
                 state="ACTIVE" if (rt.phase in {"ACTIVE", "DECODING", "PREFILLING"} and not rt.is_recomputing) else rt.phase,
                 admission_seq_no=rt.enqueue_seq_no,
                 committed_history_tokens=len(rt.input_ids) + len(rt.output),
-                reclaimable_pages=len(table.pages),
+                reclaimable_pages=len(private_handles),
                 preemption_count=rt.preemption_count,
                 steps_since_last_resume=rt.steps_since_last_resume,
                 request_generation=rt.request_generation,
                 expected_table_version=table.table_version,
-                reclaimable_handles=table.pages,
+                reclaimable_handles=private_handles,
             )
             ev = policy.evaluate_candidate(cand)
             self._record_preemption_event(
@@ -2026,6 +2774,7 @@ class Engine:
             )
             self._wakeup_cond.notify_all()
             return "PREEMPT_PENDING"
+        lease_snapshots = self._snapshot_cached_leases_for_table(rid)
         ok, detached = self._paged_store.preempt_detach_and_reclaim(
             table,
             expected_table_version=intent.expected_table_version,
@@ -2055,6 +2804,7 @@ class Engine:
             )
             self._wakeup_cond.notify_all()
             return "PREEMPT_PENDING"
+        self._emit_lease_released_events(rid, lease_snapshots, telemetry=rt.request.telemetry)
         self._finish_preempt_transition(rt, detached)
         return "PREEMPTED"
 
@@ -2087,6 +2837,15 @@ class Engine:
         rt.pending_preemption_intent = None
         rt.waiting_steps = 0
         rt.is_recomputing = False
+        rt.active_matched_prefix_tokens = 0
+        rt.active_reusable_prefix_tokens = 0
+        rt.active_forced_recompute_tokens = 0
+        rt.active_locally_computed_tokens = 0
+        rt.matched_extent_ids = ()
+        rt.matched_opaque_path_ids = ()
+        rt.request_lease_id = None
+        rt.acquired_extent_ids = ()
+        rt.acquired_handles = ()
         rt.announced_allocations.clear()
         rt.announced_allocated_pages = 0
         self._phase_batched(rt, "PREEMPTED")
@@ -2135,22 +2894,25 @@ class Engine:
             extra_fences = (rt.inflight_group.fence,)
         if rt.in_flight or self._paged_store.has_unresolved_fences(table, extra_fences):
             return False
+        lease_snapshots = self._snapshot_cached_leases_for_table(rid)
         ok, detached = self._paged_store.preempt_detach_and_reclaim(table)
         if not ok:
             return False
+        self._emit_lease_released_events(rid, lease_snapshots, telemetry=rt.request.telemetry)
         self._finish_preempt_transition(rt, detached)
         return True
 
     def _ensure_paged_allocation_announced(self, rt: _BatchedRequestRuntime) -> str:
         assert self._paged_store is not None
         table = self._paged_store.table_for(rt.request.request_id)
-        if len(table.pages) > rt.announced_allocated_pages:
-            added_pages = len(table.pages) - rt.announced_allocated_pages
+        private_pages = max(0, len(table.pages) - table.shared_prefix_pages)
+        if private_pages > rt.announced_allocated_pages:
+            added_pages = private_pages - rt.announced_allocated_pages
             added_bytes = added_pages * self._paged_store.layout.bytes_per_page
             slot_id = rt.slot_id if rt.slot_id is not None else rt.enqueue_seq_no
             alloc_id = f"kv-{slot_id}-seg{rt.announced_allocation_seq}"
             rt.announced_allocation_seq += 1
-            rt.announced_allocated_pages = len(table.pages)
+            rt.announced_allocated_pages = private_pages
             rt.announced_allocations.append((alloc_id, added_pages, added_bytes))
             if rt.session is not None or rt.request.telemetry in {"request", "ops"}:
                 self._emit_batched_for_request(
@@ -2410,6 +3172,8 @@ class Engine:
                             stepped_this_cycle.add(rid)
 
                     if not self._waiting and not self._preempted and not self._active_batch:
+                        if self._prefix_index_mode == "radix":
+                            self._emit_kv_snapshot(step_id=self._step_id)
                         self._step_id += 1
                         self._snapshot_version += 1
                         self._refresh_admission_watermarks()
@@ -2417,6 +3181,17 @@ class Engine:
                         continue
 
                     # 3. Build immutable EngineSnapshot and invoke pure Scheduler.plan().
+                    prefix_snap = (
+                        self._prefix_index.snapshot()
+                        if self._prefix_index_mode == "radix"
+                        else None
+                    )
+                    if prefix_snap is not None:
+                        for rt in self._waiting.values():
+                            self._run_prefix_lookup_if_needed(rt, prefix_snap, is_preempted=False)
+                        for rt in self._preempted.values():
+                            self._run_prefix_lookup_if_needed(rt, prefix_snap, is_preempted=True)
+
                     waiting_snaps = tuple(
                         RequestSnapshot(
                             request_id=rt.request.request_id,
@@ -2430,7 +3205,15 @@ class Engine:
                             has_contiguous_slot=False,
                             cancel_requested=rt.outcome is not None,
                             required_kv_pages=(
-                                math.ceil(len(rt.input_ids) / self._page_size_tokens)
+                                max(
+                                    1,
+                                    math.ceil(len(rt.input_ids) / self._page_size_tokens)
+                                    - (
+                                        (rt.active_reusable_prefix_tokens // self._page_size_tokens)
+                                        if self._prefix_index_mode == "radix"
+                                        else 0
+                                    ),
+                                )
                                 if self._paged_store is not None and self._page_size_tokens is not None
                                 else 1
                             ),
@@ -2438,6 +3221,10 @@ class Engine:
                             is_recomputing=False,
                             allocated_kv_pages=0,
                             prefill_chunks_committed=0,
+                            estimated_saved_tokens=rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            reusable_prefix_tokens=rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            matched_prefix_tokens=rt.active_matched_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            forced_recompute_tokens=rt.active_forced_recompute_tokens if self._prefix_index_mode == "radix" else 0,
                         )
                         for rt in self._waiting.values()
                     )
@@ -2454,7 +3241,15 @@ class Engine:
                             has_contiguous_slot=False,
                             cancel_requested=rt.outcome is not None,
                             required_kv_pages=(
-                                math.ceil((len(rt.input_ids) + len(rt.output)) / self._page_size_tokens)
+                                max(
+                                    1,
+                                    math.ceil((len(rt.input_ids) + len(rt.output)) / self._page_size_tokens)
+                                    - (
+                                        (rt.active_reusable_prefix_tokens // self._page_size_tokens)
+                                        if self._prefix_index_mode == "radix"
+                                        else 0
+                                    ),
+                                )
                                 if self._paged_store is not None and self._page_size_tokens is not None
                                 else 1
                             ),
@@ -2470,6 +3265,10 @@ class Engine:
                             is_recomputing=False,
                             allocated_kv_pages=0,
                             prefill_chunks_committed=rt.prefill_chunks_committed,
+                            estimated_saved_tokens=rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            reusable_prefix_tokens=rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            matched_prefix_tokens=rt.active_matched_prefix_tokens if self._prefix_index_mode == "radix" else 0,
+                            forced_recompute_tokens=rt.active_forced_recompute_tokens if self._prefix_index_mode == "radix" else 0,
                         )
                         for rt in self._preempted.values()
                     )
@@ -2479,8 +3278,22 @@ class Engine:
                         rid = rt.request.request_id
                         if self._paged_store is not None and self._page_size_tokens is not None and rt.paged_registered:
                             tbl = self._paged_store.table_for(rid)
-                            reclaimable_pages = len(tbl.pages)
-                            reclaimable_handles = tbl.pages
+                            allocated_kv_pages_snap = len(tbl.pages)
+                            if self._prefix_index_mode == "radix":
+                                priv_handles = tuple(
+                                    h
+                                    for h in tbl.pages
+                                    if (
+                                        self._paged_store.allocator._records[h.page_id].cache_owner is None
+                                        and not self._paged_store.allocator._records[h.page_id].cache_indexed
+                                        and len(self._paged_store.allocator._records[h.page_id].request_leases) == 1
+                                    )
+                                )
+                                reclaimable_pages = len(priv_handles)
+                                reclaimable_handles = priv_handles
+                            else:
+                                reclaimable_pages = len(tbl.pages)
+                                reclaimable_handles = tbl.pages
                             table_ver = tbl.table_version
                             needs_decode_page = (
                                 rt.outcome is None
@@ -2490,6 +3303,7 @@ class Engine:
                                 and (rt.kv_valid_tokens % self._page_size_tokens) == 0
                             )
                         else:
+                            allocated_kv_pages_snap = 0
                             reclaimable_pages = 0
                             reclaimable_handles = ()
                             table_ver = 0
@@ -2497,15 +3311,24 @@ class Engine:
                         if rt.is_recomputing:
                             snap_prompt_tokens = len(rt.input_ids) + len(rt.output)
                             snap_committed = rt.committed_context_tokens
+                            snap_reusable = rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0
+                            snap_matched = rt.active_matched_prefix_tokens if self._prefix_index_mode == "radix" else 0
+                            snap_forced = rt.active_forced_recompute_tokens if self._prefix_index_mode == "radix" else 0
                         elif rt.phase == "PREFILLING":
                             snap_prompt_tokens = len(rt.input_ids)
                             snap_committed = rt.committed_context_tokens
+                            snap_reusable = rt.active_reusable_prefix_tokens if self._prefix_index_mode == "radix" else 0
+                            snap_matched = rt.active_matched_prefix_tokens if self._prefix_index_mode == "radix" else 0
+                            snap_forced = rt.active_forced_recompute_tokens if self._prefix_index_mode == "radix" else 0
                         else:
                             snap_prompt_tokens = len(rt.input_ids)
                             snap_committed = min(
                                 snap_prompt_tokens,
                                 rt.committed_context_tokens if self._prefill_mode == "chunked" else snap_prompt_tokens,
                             )
+                            snap_reusable = 0
+                            snap_matched = 0
+                            snap_forced = 0
                         snap = RequestSnapshot(
                             request_id=rid,
                             enqueue_seq_no=rt.enqueue_seq_no,
@@ -2527,8 +3350,12 @@ class Engine:
                             stepped_this_cycle=rid in stepped_this_cycle,
                             committed_context_tokens=snap_committed,
                             is_recomputing=rt.is_recomputing,
-                            allocated_kv_pages=reclaimable_pages,
+                            allocated_kv_pages=allocated_kv_pages_snap,
                             prefill_chunks_committed=rt.prefill_chunks_committed,
+                            estimated_saved_tokens=snap_reusable,
+                            reusable_prefix_tokens=snap_reusable,
+                            matched_prefix_tokens=snap_matched,
+                            forced_recompute_tokens=snap_forced,
                         )
                         if rt.phase == "PREEMPT_PENDING":
                             preempt_pending_list.append(snap)
@@ -2543,18 +3370,46 @@ class Engine:
                         free_pages_for_plan = None
                         free_slots_snap = self._slot_pool.free_slots
 
-                    snapshot = EngineSnapshot(
-                        snapshot_version=self._snapshot_version,
-                        step_id=self._step_id,
-                        waiting=waiting_snaps,
-                        active_decode=tuple(active_snaps_list),
-                        free_contiguous_slots=free_slots_snap,
-                        free_kv_pages=free_pages_for_plan,
-                        now_ns=perf_counter_ns(),
-                        preempted=preempted_snaps,
-                        preempt_pending=tuple(preempt_pending_list),
-                        page_size_tokens=self._page_size_tokens,
-                    )
+                    if prefix_snap is not None:
+                        evictable_candidates = tuple(
+                            (ext.extent_id, len(ext.handles), ext.lru_seq)
+                            for ext in prefix_snap.extents
+                            if ext.is_leaf
+                            and ext.ownership.request_lease_count == 0
+                            and ext.ownership.inflight_reader_writer_count == 0
+                            and ext.ownership.cache_indexed
+                            and ext.ownership.cache_owner is not None
+                        )
+                        snapshot = EngineSnapshot(
+                            snapshot_version=self._snapshot_version,
+                            step_id=self._step_id,
+                            waiting=waiting_snaps,
+                            active_decode=tuple(active_snaps_list),
+                            free_contiguous_slots=free_slots_snap,
+                            free_kv_pages=free_pages_for_plan,
+                            now_ns=perf_counter_ns(),
+                            preempted=preempted_snaps,
+                            preempt_pending=tuple(preempt_pending_list),
+                            page_size_tokens=self._page_size_tokens,
+                            prefix_index_mode="radix",
+                            prefix_index_version=prefix_snap.index_version,
+                            cached_kv_pages=prefix_snap.cached_pages,
+                            evictable_prefix_pages=sum(c[1] for c in evictable_candidates),
+                            evictable_prefix_candidates=evictable_candidates,
+                        )
+                    else:
+                        snapshot = EngineSnapshot(
+                            snapshot_version=self._snapshot_version,
+                            step_id=self._step_id,
+                            waiting=waiting_snaps,
+                            active_decode=tuple(active_snaps_list),
+                            free_contiguous_slots=free_slots_snap,
+                            free_kv_pages=free_pages_for_plan,
+                            now_ns=perf_counter_ns(),
+                            preempted=preempted_snaps,
+                            preempt_pending=tuple(preempt_pending_list),
+                            page_size_tokens=self._page_size_tokens,
+                        )
                     plan = self._scheduler.plan(snapshot, self._step_budget)
                     self._schedule_plans.append(plan)
 
@@ -2660,6 +3515,39 @@ class Engine:
                                         "config_digest": self._chunk_policy_digest,
                                     },
                                 )
+
+                    # Execute planned prefix cache evictions before preemption/groups.
+                    if self._prefix_index_mode == "radix" and plan.prefix_eviction_intents:
+                        assert isinstance(self._prefix_index, RadixPrefixIndex) and self._paged_store is not None
+                        expected_evict_ver = plan.prefix_eviction_intents[0].expected_index_version
+                        for ev_item in plan.prefix_eviction_intents:
+                            cur_snap = self._prefix_index.snapshot()
+                            ext_snap = next(
+                                (ext for ext in cur_snap.extents if ext.extent_id == ev_item.extent_id),
+                                None,
+                            )
+                            if (
+                                ext_snap is None
+                                or cur_snap.index_version != expected_evict_ver
+                                or ext_snap.ownership.cache_owner is None
+                            ):
+                                self._prefix_stale_aborts += 1
+                                break
+                            ev_intent = EvictionIntentV1(
+                                extent_id=ext_snap.extent_id,
+                                opaque_path_id=ext_snap.opaque_path_id,
+                                expected_index_version=expected_evict_ver,
+                                expected_cache_owner=ext_snap.ownership.cache_owner,
+                                handles=ext_snap.handles,
+                                lru_seq=ext_snap.lru_seq,
+                                reason="LRU_LEAF_EVICTION",
+                            )
+                            ev_res = self._execute_evict_leaf(ev_intent, eviction_reason="lru_leaf_v1")
+                            if ev_res.evicted:
+                                expected_evict_ver = ev_res.index_version_after
+                                self._snapshot_version += 1
+                            else:
+                                break
 
                     # Execute planned preemption intents before launching decode/prefill/mixed groups.
                     if plan.preemption_intents:
@@ -2947,84 +3835,234 @@ class Engine:
 
                         if plan.mixed_group is not None:
                             assert self._paged_store is not None and self._page_size_tokens is not None
+                            stale_acquire_reason: str | None = None
                             for row in plan.mixed_rows:
                                 rid = row.request_id
                                 if row.row_type == "decode":
                                     continue
-                                if rid in self._preempted:
-                                    rt = self._preempted.pop(rid)
-                                    if not rt.paged_registered:
+                                is_preempt_resume = rid in self._preempted
+                                rt_cand = self._preempted.get(rid) if is_preempt_resume else self._waiting.get(rid)
+                                if rt_cand is None:
+                                    continue
+                                if rt_cand.active_reusable_prefix_tokens > 0:
+                                    assert self._prefix_index_mode == "radix"
+                                    assert isinstance(self._prefix_index, RadixPrefixIndex)
+                                    assert rt_cand.prefix_key is not None
+                                    if self._prefix_drain_latched:
+                                        stale_acquire_reason = "PREFIX_CACHE_DRAINING"
+                                        rt_cand.lookup_invalidation_seq += 1
+                                        break
+                                    reusable_pages = rt_cand.active_reusable_prefix_tokens // self._page_size_tokens
+                                    full_toks = (
+                                        (*rt_cand.input_ids, *rt_cand.output)
+                                        if is_preempt_resume
+                                        else rt_cand.input_ids
+                                    )
+                                    acq_key = PrefixKeyV1(
+                                        pool_identity_digest=rt_cand.prefix_key.pool_identity_digest,
+                                        tokenizer_revision=rt_cand.prefix_key.tokenizer_revision,
+                                        input_template_digest=rt_cand.prefix_key.input_template_digest,
+                                        namespace=rt_cand.prefix_key.namespace,
+                                        token_ids=full_toks,
+                                        namespace_salt=rt_cand.prefix_key.namespace_salt,
+                                        schema_version=rt_cand.prefix_key.schema_version,
+                                    )
+                                    lease_id = f"lease-{rid}-g{rt_cand.request_generation}-s{self._step_id}"
+                                    ok, prefix_handles, acquired_extents, ver_after, acq_reason = (
+                                        self._prefix_index.acquire(
+                                            acq_key,
+                                            rid,
+                                            lease_id,
+                                            rt_cand.matched_index_version,
+                                            rt_cand.matched_extent_ids,
+                                            self._paged_store,
+                                            reusable_pages=reusable_pages,
+                                        )
+                                    )
+                                    if not ok:
+                                        self._prefix_stale_aborts += 1
+                                        rt_cand.lookup_invalidation_seq += 1
+                                        stale_acquire_reason = acq_reason
+                                        break
+                                    if not rt_cand.paged_registered:
+                                        table = self._paged_store.register_request(rid)
+                                        rt_cand.paged_registered = True
+                                    else:
+                                        table = self._paged_store.table_for(rid)
+                                    self._paged_store.attach_cached_prefix_pages(
+                                        table,
+                                        prefix_handles,
+                                        full_toks[: rt_cand.active_reusable_prefix_tokens],
+                                        lease_id,
+                                    )
+                                    rt_cand.request_lease_id = lease_id
+                                    rt_cand.acquired_handles = prefix_handles
+                                    rt_cand.acquired_extent_ids = acquired_extents
+                                    rt_cand.kv_valid_tokens = rt_cand.active_reusable_prefix_tokens
+                                    rt_cand.committed_context_tokens = rt_cand.active_reusable_prefix_tokens
+                                    tx_id = self._next_tx_id("tx-acq")
+                                    handles_by_ext: dict[str, list[PageHandleV1]] = {}
+                                    for h in prefix_handles:
+                                        c_owner = self._paged_store.allocator._records[h.page_id].cache_owner
+                                        ext_id = c_owner.removeprefix("extent:") if c_owner is not None else "unknown"
+                                        handles_by_ext.setdefault(ext_id, []).append(h)
+                                    for ext_id, ext_hs in handles_by_ext.items():
+                                        own_after = self._extent_ownership(ext_hs)
+                                        own_before = {
+                                            **own_after,
+                                            "request_lease_count": max(0, own_after["request_lease_count"] - 1),
+                                        }
+                                        self._emit_batched_event(
+                                            BK.KV_REQUEST_LEASE_ACQUIRED,
+                                            {
+                                                "transaction_id": tx_id,
+                                                "request_id": rid,
+                                                "request_lease_id": lease_id,
+                                                "extent_id": ext_id,
+                                                "expected_index_version": rt_cand.matched_index_version,
+                                                "actual_index_version": ver_after,
+                                                "handles": [h.to_dict() for h in ext_hs],
+                                                "ownership_before": own_before,
+                                                "ownership_after": own_after,
+                                            },
+                                            telemetry=rt_cand.request.telemetry,
+                                        )
+                                else:
+                                    if not rt_cand.paged_registered:
                                         self._paged_store.register_request(rid)
-                                        rt.paged_registered = True
-                                    if rt.slot_id is None:
-                                        rt.slot_id = rt.enqueue_seq_no
-                                    rt.is_recomputing = True
-                                    rt.committed_context_tokens = 0
-                                    rt.waiting_steps = 0
+                                        rt_cand.paged_registered = True
+                                    rt_cand.kv_valid_tokens = 0
+                                    rt_cand.committed_context_tokens = 0
+
+                                if is_preempt_resume:
+                                    self._preempted.pop(rid)
+                                    if rt_cand.slot_id is None:
+                                        rt_cand.slot_id = rt_cand.enqueue_seq_no
+                                    rt_cand.is_recomputing = True
+                                    rt_cand.waiting_steps = 0
                                     newly_recomputing_ids.add(rid)
-                                    newly_acquired_prefill.append(rt)
-                                    self._phase_batched(rt, "RECOMPUTING")
-                                    self._active_batch[rid] = rt
-                                    ctx_len = len(rt.input_ids) + len(rt.output)
+                                    newly_acquired_prefill.append(rt_cand)
+                                    self._phase_batched(rt_cand, "RECOMPUTING")
+                                    self._active_batch[rid] = rt_cand
+                                    ctx_len = len(rt_cand.input_ids) + len(rt_cand.output)
                                     alloc_bytes = (
-                                        math.ceil(ctx_len / self._page_size_tokens)
+                                        max(0, math.ceil(ctx_len / self._page_size_tokens) - (rt_cand.active_reusable_prefix_tokens // self._page_size_tokens))
                                         * self._paged_store.layout.bytes_per_page
                                     )
                                     self._emit_batched_event(
                                         BK.KV_SLOT_ACQUIRED,
                                         {
                                             "request_id": rid,
-                                            "slot_id": rt.slot_id,
+                                            "slot_id": rt_cand.slot_id,
                                             "capacity_tokens": self.capacity,
                                             "allocated_bytes": alloc_bytes,
                                         },
-                                        telemetry=rt.request.telemetry,
+                                        telemetry=rt_cand.request.telemetry,
                                     )
                                     self._record_preemption_event(
                                         "request.resume_started",
                                         {
                                             "request_id": rid,
-                                            "request_generation": rt.request_generation,
+                                            "request_generation": rt_cand.request_generation,
                                             "logical_history_token_count": ctx_len,
-                                            "recomputed_tokens": ctx_len,
-                                            "next_output_position": rt.sampling.next_output_position,
-                                            "rng_draws_consumed": rt.sampling.rng_draws_consumed,
+                                            "recomputed_tokens": ctx_len - rt_cand.active_reusable_prefix_tokens,
+                                            "next_output_position": rt_cand.sampling.next_output_position,
+                                            "rng_draws_consumed": rt_cand.sampling.rng_draws_consumed,
                                         },
                                     )
-                                elif rid in self._waiting:
-                                    rt = self._waiting.pop(rid)
-                                    self._paged_store.register_request(rid)
-                                    rt.paged_registered = True
-                                    rt.slot_id = rt.enqueue_seq_no
-                                    rt.is_recomputing = False
-                                    rt.committed_context_tokens = 0
-                                    rt.waiting_steps = 0
-                                    newly_acquired_prefill.append(rt)
-                                    self._phase_batched(rt, "PREFILLING")
-                                    self._active_batch[rid] = rt
+                                else:
+                                    self._waiting.pop(rid)
+                                    rt_cand.slot_id = rt_cand.enqueue_seq_no
+                                    rt_cand.is_recomputing = False
+                                    rt_cand.waiting_steps = 0
+                                    newly_acquired_prefill.append(rt_cand)
+                                    self._phase_batched(rt_cand, "PREFILLING")
+                                    self._active_batch[rid] = rt_cand
                                     alloc_bytes = (
-                                        math.ceil(len(rt.input_ids) / self._page_size_tokens)
+                                        max(0, math.ceil(len(rt_cand.input_ids) / self._page_size_tokens) - (rt_cand.active_reusable_prefix_tokens // self._page_size_tokens))
                                         * self._paged_store.layout.bytes_per_page
                                     )
                                     self._emit_batched_event(
                                         BK.KV_SLOT_ACQUIRED,
                                         {
                                             "request_id": rid,
-                                            "slot_id": rt.slot_id,
+                                            "slot_id": rt_cand.slot_id,
                                             "capacity_tokens": self.capacity,
                                             "allocated_bytes": alloc_bytes,
                                         },
-                                        telemetry=rt.request.telemetry,
+                                        telemetry=rt_cand.request.telemetry,
                                     )
+
+                            if stale_acquire_reason is not None:
+                                if decode_prepared is not None:
+                                    self._batched_executor.rollback_prepared(decode_prepared)
+                                if prefill_prepared is not None:
+                                    self._batched_executor.rollback_prepared(prefill_prepared)
+                                for rt_acq in newly_acquired_prefill:
+                                    acq_rid = rt_acq.request.request_id
+                                    self._active_batch.pop(acq_rid, None)
+                                    self._release_batched_slot(rt_acq)
+                                    rt_acq.kv_valid_tokens = 0
+                                    rt_acq.committed_context_tokens = 0
+                                    rt_acq.active_matched_prefix_tokens = 0
+                                    rt_acq.active_reusable_prefix_tokens = 0
+                                    rt_acq.active_forced_recompute_tokens = 0
+                                    rt_acq.active_locally_computed_tokens = 0
+                                    rt_acq.lookup_invalidation_seq += 1
+                                    if acq_rid in newly_recomputing_ids:
+                                        rt_acq.phase = "PREEMPTED"
+                                        rt_acq.is_recomputing = False
+                                        self._preempted[acq_rid] = rt_acq
+                                    else:
+                                        rt_acq.phase = "WAITING"
+                                        self._waiting[acq_rid] = rt_acq
+                                if newly_acquired_prefill:
+                                    self._waiting = dict(
+                                        sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
+                                    )
+                                    self._preempted = dict(
+                                        sorted(self._preempted.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
+                                    )
+                                if plan_record is not None:
+                                    plan_record["rolled_back"] = True
+                                    plan_record["rollback_reason"] = stale_acquire_reason
+                                    plan_record["mixed_rows"] = []
+                                self._emit_batched_event(
+                                    BK.SCHEDULER_PLAN_ROLLED_BACK,
+                                    {
+                                        "step_id": plan.step_id,
+                                        "snapshot_version": plan.snapshot_version,
+                                        "reason": stale_acquire_reason,
+                                    },
+                                )
+                                self._step_id += 1
+                                self._snapshot_version += 1
+                                continue
+
+                            exec_chunk_specs = tuple(
+                                ChunkRangeSpec(
+                                    request_id=row.request_id,
+                                    row_type=row.row_type,
+                                    start_token=row.start_token,
+                                    query_len=row.query_len,
+                                    end_token=row.end_token,
+                                    total_prefill_tokens=row.total_prefill_tokens,
+                                    is_final_chunk=row.is_final_chunk,
+                                    is_recompute=row.is_recompute,
+                                    expected_request_generation=row.expected_request_generation,
+                                    expected_table_version=self._paged_store.table_for(row.request_id).table_version,
+                                )
+                                for row in plan.mixed_rows
+                            )
                             token_slices = [
                                 (*self._active_batch[row.request_id].input_ids, *self._active_batch[row.request_id].output)[
                                     row.start_token:row.end_token
                                 ]
-                                for row in plan.mixed_rows
+                                for row in exec_chunk_specs
                             ]
                             mixed_prepared = self._batched_executor.prepare_mixed_group(
                                 group_id=plan.mixed_group.group_id,
-                                chunk_specs=plan.mixed_rows,
+                                chunk_specs=exec_chunk_specs,
                                 token_slices=token_slices,
                                 snapshot_version=plan.snapshot_version,
                             )
@@ -3196,15 +4234,21 @@ class Engine:
                         for rt in newly_acquired_prefill:
                             rid = rt.request.request_id
                             self._active_batch.pop(rid, None)
+                            self._release_batched_slot(rt)
+                            rt.kv_valid_tokens = 0
+                            rt.committed_context_tokens = 0
+                            rt.active_matched_prefix_tokens = 0
+                            rt.active_reusable_prefix_tokens = 0
+                            rt.active_forced_recompute_tokens = 0
+                            rt.active_locally_computed_tokens = 0
+                            rt.lookup_invalidation_seq += 1
                             if rt.outcome is not None:
-                                self._release_batched_slot(rt)
                                 self._finalize_batched_runtime(rt)
                             elif rid in newly_recomputing_ids:
                                 rt.phase = "PREEMPTED"
                                 rt.is_recomputing = False
                                 self._preempted[rid] = rt
                             else:
-                                self._release_batched_slot(rt)
                                 rt.phase = "WAITING"
                                 self._waiting[rid] = rt
                         if newly_acquired_prefill:
@@ -3243,6 +4287,8 @@ class Engine:
                         break
 
                 with self._state_lock:
+                    if self._prefix_index_mode == "radix":
+                        self._emit_kv_snapshot(step_id=self._step_id)
                     self._step_id += 1
                     self._snapshot_version += 1
                     self._refresh_admission_watermarks()
@@ -3328,15 +4374,21 @@ class Engine:
                     rid = rt.request.request_id
                     if rid in group.request_ids:
                         self._active_batch.pop(rid, None)
+                        self._release_batched_slot(rt)
+                        rt.kv_valid_tokens = 0
+                        rt.committed_context_tokens = 0
+                        rt.active_matched_prefix_tokens = 0
+                        rt.active_reusable_prefix_tokens = 0
+                        rt.active_forced_recompute_tokens = 0
+                        rt.active_locally_computed_tokens = 0
+                        rt.lookup_invalidation_seq += 1
                         if rt.outcome is not None:
-                            self._release_batched_slot(rt)
                             self._finalize_batched_runtime(rt)
                         elif rid in recomputing_ids:
                             rt.phase = "PREEMPTED"
                             rt.is_recomputing = False
                             self._preempted[rid] = rt
                         else:
-                            self._release_batched_slot(rt)
                             rt.phase = "WAITING"
                             self._waiting[rid] = rt
                 self._waiting = dict(sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
@@ -3380,6 +4432,16 @@ class Engine:
                 forward_payloads.append(payload)
                 self._phase_batched(rt, phase)
                 self._emit_batched_for_request(rt, K.MODEL_FORWARD_STARTED, payload)
+                if (rt.reused_prefix_tokens > 0 or rt.active_reusable_prefix_tokens > 0) and rt.session is not None and not rt.capture_broken:
+                    rt.capture_broken = True
+                    rt.capture_error = "PREFIX_REUSE_V07_NOT_IN_V02_CAPTURE_SCHEMA"
+                    try:
+                        rt.session.mark_incomplete(
+                            rt.capture_error,
+                            critical_event_drop_count=rt.capture_critical_drop_count,
+                        )
+                    except Exception:
+                        pass
                 if self._paged_store is not None:
                     alloc_id = self._ensure_paged_allocation_announced(rt)
                 else:
@@ -3396,6 +4458,108 @@ class Engine:
                 self._emit_batched_for_request(
                     rt, K.KV_WRITE_STARTED, {**write, "measurement_boundary": "host_before_launch"}
                 )
+
+            inflight_cached_records: list[tuple[str, tuple[PageHandleV1, ...]]] = []
+            inflight_cached_tuple: tuple[PageHandleV1, ...] = ()
+            inflight_private_tuple: tuple[PageHandleV1, ...] = ()
+            inflight_read_ticket_id = f"ticket-{group.group_id}-r"
+            inflight_rw_ticket_id = f"ticket-{group.group_id}-rw"
+            if self._prefix_index_mode == "radix" and self._paged_store is not None:
+                cached_by_ext: dict[str, list[PageHandleV1]] = {}
+                cached_list: list[PageHandleV1] = []
+                private_list: list[PageHandleV1] = []
+                seen_pids: set[int] = set()
+                for rid in group.request_ids:
+                    if rid in self._paged_store._tables:
+                        for h in self._paged_store.table_for(rid).pages:
+                            if h.page_id in seen_pids:
+                                continue
+                            seen_pids.add(h.page_id)
+                            rec = self._paged_store.allocator._records[h.page_id]
+                            if rec.cache_indexed and rec.cache_owner is not None:
+                                cached_list.append(h)
+                                ext_id = rec.cache_owner.removeprefix("extent:")
+                                cached_by_ext.setdefault(ext_id, []).append(h)
+                            else:
+                                private_list.append(h)
+                inflight_cached_records = [(ext_id, tuple(hs)) for ext_id, hs in cached_by_ext.items()]
+                inflight_cached_tuple = tuple(cached_list)
+                inflight_private_tuple = tuple(private_list)
+                if inflight_cached_tuple:
+                    self._paged_store.begin_inflight_access(
+                        inflight_cached_tuple, inflight_read_ticket_id, "read"
+                    )
+                    tx_id = self._next_tx_id("tx-inf")
+                    cur_ver = self._prefix_index.index_version
+                    for ext_id, ext_hs in inflight_cached_records:
+                        own_after = self._extent_ownership(ext_hs)
+                        own_before = {
+                            **own_after,
+                            "inflight_reader_writer_count": max(0, own_after["inflight_reader_writer_count"] - 1),
+                        }
+                        self._emit_batched_event(
+                            BK.KV_INFLIGHT_ACCESS_STARTED,
+                            {
+                                "transaction_id": tx_id,
+                                "ticket_id": inflight_read_ticket_id,
+                                "access_kind": "read",
+                                "extent_id": ext_id,
+                                "expected_index_version": cur_ver,
+                                "actual_index_version": cur_ver,
+                                "handles": [h.to_dict() for h in ext_hs],
+                                "ownership_before": own_before,
+                                "ownership_after": own_after,
+                            },
+                        )
+                if inflight_private_tuple:
+                    self._paged_store.begin_inflight_access(
+                        inflight_private_tuple, inflight_rw_ticket_id, "read_write"
+                    )
+
+        def _finish_inflight(fence: CompletionFence) -> None:
+            if self._prefix_index_mode != "radix" or self._paged_store is None:
+                return
+            if inflight_private_tuple:
+                still_alloc_priv = tuple(
+                    h
+                    for h in inflight_private_tuple
+                    if self._paged_store.allocator._records[h.page_id].state == "ALLOCATED"
+                    and inflight_rw_ticket_id in self._paged_store.allocator._records[h.page_id].inflight_tickets
+                )
+                if still_alloc_priv:
+                    self._paged_store.finish_inflight_access(still_alloc_priv, inflight_rw_ticket_id, fence)
+            if inflight_cached_tuple:
+                still_alloc_cached = tuple(
+                    h
+                    for h in inflight_cached_tuple
+                    if self._paged_store.allocator._records[h.page_id].state == "ALLOCATED"
+                    and inflight_read_ticket_id in self._paged_store.allocator._records[h.page_id].inflight_tickets
+                )
+                if still_alloc_cached:
+                    self._paged_store.finish_inflight_access(still_alloc_cached, inflight_read_ticket_id, fence)
+                    tx_id = self._next_tx_id("tx-inf-done")
+                    cur_ver = self._prefix_index.index_version
+                    for ext_id, ext_hs in inflight_cached_records:
+                        own_after = self._extent_ownership(ext_hs)
+                        own_before = {
+                            **own_after,
+                            "inflight_reader_writer_count": own_after["inflight_reader_writer_count"] + 1,
+                        }
+                        self._emit_batched_event(
+                            BK.KV_INFLIGHT_ACCESS_FINISHED,
+                            {
+                                "transaction_id": tx_id,
+                                "ticket_id": inflight_read_ticket_id,
+                                "access_kind": "read",
+                                "extent_id": ext_id,
+                                "fence_completed": True,
+                                "expected_index_version": cur_ver,
+                                "actual_index_version": cur_ver,
+                                "handles": [h.to_dict() for h in ext_hs],
+                                "ownership_before": own_before,
+                                "ownership_after": own_after,
+                            },
+                        )
 
         started = perf_counter_ns()
         try:
@@ -3424,6 +4588,7 @@ class Engine:
                             self._quarantine_batched(rt_unhealthy, "FENCE_OR_RESOURCE_STATE_UNKNOWN")
                     return
                 # Known execution failure with completed cleanup fence: fail affected requests cleanly.
+                _finish_inflight(group.fence if group.fence is not None and group.fence.is_complete() is True else ImmediateFence())
                 leases_snapshot = group.leases
                 self._batched_executor.finish_group(group)
                 for row_idx, rid in enumerate(group.request_ids):
@@ -3461,6 +4626,8 @@ class Engine:
 
         # Successful group execution & fence resolution: resolve per row atomically.
         with self._state_lock:
+            assert group.fence is not None
+            _finish_inflight(group.fence)
             for row_idx, rid in enumerate(group.request_ids):
                 rt = self._active_batch[rid]
                 rt.in_flight = False
@@ -3573,15 +4740,16 @@ class Engine:
                             "plan_digest": plan_digest,
                         },
                     )
-                    self._schedule_request_summaries[rid] = {
-                        "request_id": rid,
-                        "total_prefill_tokens": len(rt.input_ids),
-                        "committed_context_tokens": rt.committed_context_tokens,
-                        "prefill_chunks": rt.prefill_chunks_committed,
-                        "recompute_chunks": rt.recompute_chunks_committed,
-                        "prefill_chunk_tokens": list(rt.prefill_chunk_tokens),
-                        "outcome": rt.outcome,
-                    }
+                    self._schedule_request_summaries[rid].update(
+                        {
+                            "committed_context_tokens": rt.committed_context_tokens,
+                            "prefill_chunks": rt.prefill_chunks_committed,
+                            "recompute_chunks": rt.recompute_chunks_committed,
+                            "prefill_chunk_tokens": list(rt.prefill_chunk_tokens),
+                            "outcome": rt.outcome,
+                        }
+                    )
+                    self._maybe_publish_prefix_pages(rt)
                     continue
 
                 if rt.is_recomputing:
@@ -3627,18 +4795,23 @@ class Engine:
                                 "plan_digest": plan_digest,
                             },
                         )
-                    self._schedule_request_summaries[rid] = {
-                        "request_id": rid,
-                        "total_prefill_tokens": len(rt.input_ids),
-                        "committed_context_tokens": rt.committed_context_tokens,
-                        "prefill_chunks": rt.prefill_chunks_committed,
-                        "recompute_chunks": rt.recompute_chunks_committed,
-                        "prefill_chunk_tokens": list(rt.prefill_chunk_tokens),
-                        "outcome": rt.outcome,
-                    }
+                    self._schedule_request_summaries[rid].update(
+                        {
+                            "committed_context_tokens": rt.committed_context_tokens,
+                            "prefill_chunks": rt.prefill_chunks_committed,
+                            "recompute_chunks": rt.recompute_chunks_committed,
+                            "prefill_chunk_tokens": list(rt.prefill_chunk_tokens),
+                            "outcome": rt.outcome,
+                        }
+                    )
+                    self._maybe_publish_prefix_pages(rt)
                     logical_history_len = len(rt.input_ids) + len(rt.output)
                     rt.steps_since_last_resume = 0
                     rt.is_recomputing = False
+                    rt.active_matched_prefix_tokens = 0
+                    rt.active_reusable_prefix_tokens = 0
+                    rt.active_forced_recompute_tokens = 0
+                    rt.active_locally_computed_tokens = 0
                     rt.base_next_logits = row_logits
                     logits_digest = sha256_json(list(row_logits))
                     cursor = ResumeCursorV1(
@@ -3751,6 +4924,14 @@ class Engine:
                         },
                     )
                     rt.open_write = None
+                if (spec is not None and spec.row_type == "prefill") or (
+                    spec is None and group.kind == "full_prefill"
+                ):
+                    self._maybe_publish_prefix_pages(rt)
+                    rt.active_matched_prefix_tokens = 0
+                    rt.active_reusable_prefix_tokens = 0
+                    rt.active_forced_recompute_tokens = 0
+                    rt.active_locally_computed_tokens = 0
 
                 self._emit_token_from_logits(
                     rt,
@@ -3811,6 +4992,16 @@ class Engine:
                 except Exception:
                     pass
             clean_pool = scheduler_stopped
+            if (
+                self._prefix_index_mode == "radix"
+                and scheduler_stopped
+                and not self._unhealthy
+                and not self._quarantine_batch
+            ):
+                try:
+                    self.drain_prefix_cache(wait=False)
+                except Exception:
+                    clean_pool = False
             if scheduler_stopped and self._batched_executor is not None and not self._unhealthy and not self._quarantine_batch:
                 try:
                     self._batched_executor.close()

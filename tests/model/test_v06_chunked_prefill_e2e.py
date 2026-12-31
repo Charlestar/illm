@@ -102,15 +102,34 @@ class _DelayedFence:
 
 
 def test_v06_engine_init_flag_validation_and_prefix_absent() -> None:
-    with pytest.raises(IllmError) as prefix_err:
+    with pytest.raises(IllmError) as prefix_contig_err:
+        Engine(
+            kv_mode="contiguous",
+            batching_mode="continuous_sync",
+            enable_prefix_cache=True,
+            project_root=ROOT,
+        )
+    assert prefix_contig_err.value.code is ErrorCode.UNSUPPORTED
+
+    with pytest.raises(IllmError) as prefix_single_err:
+        Engine(
+            kv_mode="paged",
+            batching_mode="single_request",
+            enable_prefix_cache=True,
+            project_root=ROOT,
+        )
+    assert prefix_single_err.value.code is ErrorCode.UNSUPPORTED
+
+    with pytest.raises(IllmError) as prefix_conflict_err:
         Engine(
             kv_mode="paged",
             batching_mode="continuous_sync",
             prefill_mode="chunked",
+            prefix_index_mode="none",
             enable_prefix_cache=True,
             project_root=ROOT,
         )
-    assert prefix_err.value.code is ErrorCode.UNSUPPORTED
+    assert prefix_conflict_err.value.code is ErrorCode.INVALID_ARGUMENT
 
     with pytest.raises(IllmError) as bad_kv:
         Engine(kv_mode="contiguous", batching_mode="continuous_sync", prefill_mode="chunked", project_root=ROOT)

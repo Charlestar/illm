@@ -18,9 +18,11 @@ from illm.kv_cache.paged import (
     PageTable,
     UINT64_MAX,
 )
+from illm.prefix_cache.ownership import CacheOwnershipV1
 
 __all__ = [
     "CONTIGUOUS_LAYOUT_ID",
+    "CacheOwnershipV1",
     "ContiguousKVStore",
     "ContiguousSlotPool",
     "KVLayoutSpec",

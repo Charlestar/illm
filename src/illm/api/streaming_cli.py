@@ -57,6 +57,12 @@ def add_streaming_commands(
     run.add_argument("--page-size-tokens", type=int, default=None)
     run.add_argument("--max-kv-pages", type=int, default=None)
     run.add_argument("--preemption", dest="preemption_mode", choices=("disabled", "recompute"), default=None)
+    run.add_argument("--prefix-index", dest="prefix_index_mode", choices=("none", "radix"), default=None)
+    run.add_argument("--prefix-namespace", default=None)
+    run.add_argument("--prefix-namespace-salt", default=None)
+    run.add_argument("--prefix-cache-max-pages", type=int, default=None)
+    run.add_argument("--prefix-eviction", dest="prefix_cache_eviction", choices=("none", "lru_leaf_v1"), default=None)
+    run.add_argument("--prefix-tiebreak", choices=("on", "off"), default=None)
     run.add_argument("--numerical-policy", choices=(
         "candidate-fp32", "candidate-fp16", "candidate-bf16", "legacy-fp32", "legacy-fp16", "legacy-bf16",
     ), help="explicit versioned arithmetic; omission preserves historical C0 diagnostics")
@@ -83,6 +89,12 @@ def add_streaming_commands(
     schedule.add_argument("--show-token-budget", action="store_true")
     schedule.add_argument("--show-attention-plan", action="store_true")
 
+    kv = inspect_commands.add_parser("kv")
+    kv.add_argument("capture", type=Path)
+    kv.add_argument("--show-prefix-index", action="store_true")
+    kv.add_argument("--show-ownership", action="store_true")
+    kv.add_argument("--show-evictions", action="store_true")
+
     workload = subparsers.add_parser("workload")
     workload_commands = workload.add_subparsers(dest="workload_command", required=True)
     workload_run = workload_commands.add_parser("run")
@@ -91,6 +103,10 @@ def add_streaming_commands(
     workload_run.add_argument("--device", default="cpu")
     workload_run.add_argument("--prefill", dest="prefill_mode", choices=("full", "chunked"), default=None)
     workload_run.add_argument("--chunk-size-tokens", type=int, default=None)
+    workload_run.add_argument("--prefix-index", dest="prefix_index_mode", choices=("none", "radix"), default=None)
+    workload_run.add_argument("--prefix-namespace", default=None)
+    workload_run.add_argument("--prefix-eviction", dest="prefix_cache_eviction", choices=("none", "lru_leaf_v1"), default=None)
+    workload_run.add_argument("--prefix-cache-max-pages", type=int, default=None)
     workload_run.add_argument("--capture", type=Path)
 
 
@@ -105,6 +121,8 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _inspect_request(args)
     if args.command == "inspect" and args.inspect_command == "schedule":
         return _inspect_schedule(args)
+    if args.command == "inspect" and args.inspect_command == "kv":
+        return _inspect_kv(args)
     if args.command == "workload" and args.workload_command == "run":
         return _workload_run(args)
     return None
@@ -168,6 +186,7 @@ def _validate_run_args(args: argparse.Namespace) -> None:
         ("--max-prefill-tokens-per-step", "max_prefill_tokens_per_step"),
         ("--page-size-tokens", "page_size_tokens"),
         ("--max-kv-pages", "max_kv_pages"),
+        ("--prefix-cache-max-pages", "prefix_cache_max_pages"),
     ):
         value = getattr(args, attr_name, None)
         if value is not None and (type(value) is not int or value < 1):
@@ -293,10 +312,18 @@ def _run(args: argparse.Namespace) -> int:
         "page_size_tokens",
         "max_kv_pages",
         "preemption_mode",
+        "prefix_index_mode",
+        "prefix_namespace",
+        "prefix_namespace_salt",
+        "prefix_cache_max_pages",
+        "prefix_cache_eviction",
     ):
         val = getattr(args, attr_name, None)
         if val is not None:
             extra_options[attr_name] = val
+    tiebreak_val = getattr(args, "prefix_tiebreak", None)
+    if tiebreak_val is not None:
+        extra_options["prefix_tiebreak"] = "prefix_tiebreak_v1" if tiebreak_val == "on" else "off"
     engine = Engine(
         model=model,
         device=args.device,
@@ -541,6 +568,19 @@ def _inspect_schedule(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_kv(args: argparse.Namespace) -> int:
+    from illm.capture.schedule import ScheduleCaptureBundle
+
+    bundle = ScheduleCaptureBundle.open(args.capture)
+    report = bundle.kv_inspection_report(
+        show_prefix_index=bool(args.show_prefix_index),
+        show_ownership=bool(args.show_ownership),
+        show_evictions=bool(args.show_evictions),
+    )
+    print(canonical_json_text(report))
+    return 0
+
+
 def _read_workload_json(path: Path) -> dict[str, Any]:
     resolved = _plain_output_path(path)
     if not resolved.is_file():
@@ -575,6 +615,9 @@ def _read_workload_json(path: Path) -> dict[str, Any]:
 def _workload_run(args: argparse.Namespace) -> int:
     if args.chunk_size_tokens is not None and (type(args.chunk_size_tokens) is not int or args.chunk_size_tokens < 1):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "--chunk-size-tokens must be positive")
+    prefix_max_pages = getattr(args, "prefix_cache_max_pages", None)
+    if prefix_max_pages is not None and (type(prefix_max_pages) is not int or prefix_max_pages < 1):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--prefix-cache-max-pages must be positive")
     workload = _read_workload_json(args.workload_json)
     engine_cfg = dict(workload.get("engine") or {})
     if args.prefill_mode is not None:
@@ -583,6 +626,14 @@ def _workload_run(args: argparse.Namespace) -> int:
             engine_cfg.pop("chunk_size_tokens", None)
     if args.chunk_size_tokens is not None:
         engine_cfg["chunk_size_tokens"] = args.chunk_size_tokens
+    if getattr(args, "prefix_index_mode", None) is not None:
+        engine_cfg["prefix_index_mode"] = args.prefix_index_mode
+    if getattr(args, "prefix_namespace", None) is not None:
+        engine_cfg["prefix_namespace"] = args.prefix_namespace
+    if getattr(args, "prefix_cache_eviction", None) is not None:
+        engine_cfg["prefix_cache_eviction"] = args.prefix_cache_eviction
+    if prefix_max_pages is not None:
+        engine_cfg["prefix_cache_max_pages"] = prefix_max_pages
     engine_cfg.setdefault("kv_mode", "paged")
     engine_cfg.setdefault("batching_mode", "continuous_sync")
 
@@ -606,6 +657,10 @@ def _workload_run(args: argparse.Namespace) -> int:
             )
             token_ids_raw = item.get("input_token_ids")
             token_ids = tuple(int(t) for t in token_ids_raw) if token_ids_raw is not None else None
+            prefix_kwargs: dict[str, Any] = {}
+            for key in ("prefix_namespace", "prefix_namespace_salt", "input_template_digest"):
+                if item.get(key) is not None:
+                    prefix_kwargs[key] = item[key]
             req = GenerationRequest(
                 model_spec_id=engine.model_spec_id,
                 prompt=item.get("prompt"),
@@ -615,6 +670,7 @@ def _workload_run(args: argparse.Namespace) -> int:
                 request_id=str(item.get("request_id", f"workload-req-{idx}")),
                 add_bos=item.get("add_bos"),
                 telemetry="off",
+                **prefix_kwargs,
             )
             return engine.generate(req)
 
@@ -630,7 +686,8 @@ def _workload_run(args: argparse.Namespace) -> int:
         metrics = engine.metrics()
         resource_status = engine.resource_status
         paged_status = engine.paged_status
-        summary = {
+        prefix_cache_status = getattr(engine, "prefix_cache_status", None)
+        summary: dict[str, Any] = {
             "schema_version": 1,
             "workload_id": str(workload.get("workload_id", args.workload_json.stem)),
             "model": model,
@@ -654,6 +711,8 @@ def _workload_run(args: argparse.Namespace) -> int:
             "resource_status": resource_status,
             "paged_status": paged_status,
         }
+        if prefix_cache_status is not None or engine_cfg.get("prefix_index_mode", "none") != "none":
+            summary["prefix_cache_status"] = prefix_cache_status
         print(canonical_json_text(summary))
         return 0
     finally:

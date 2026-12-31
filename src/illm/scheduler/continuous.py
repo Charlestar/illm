@@ -27,6 +27,9 @@ from illm.scheduler.preemption import (
 SUPPORTED_POLICIES = ("fcfs_aging_v1", "fcfs_v1")
 SUPPORTED_PREFILL_MODES = ("full", "chunked")
 SUPPORTED_DECODE_RESERVATION_POLICIES = ("one_token_per_eligible_decode_v1",)
+SUPPORTED_PREFIX_INDEX_MODES = ("none", "radix")
+SUPPORTED_PREFIX_TIEBREAK_POLICIES = ("off", "prefix_tiebreak_v1")
+SUPPORTED_PREFIX_EVICTION_POLICIES = ("none", "lru_leaf_v1")
 
 
 class DecisionReasonV1(str, Enum):
@@ -247,6 +250,10 @@ class RequestSnapshot:
     is_recomputing: bool = False
     allocated_kv_pages: int = 0
     prefill_chunks_committed: int = 0
+    estimated_saved_tokens: int = 0
+    reusable_prefix_tokens: int = 0
+    matched_prefix_tokens: int = 0
+    forced_recompute_tokens: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.request_id, str) or not self.request_id:
@@ -271,6 +278,10 @@ class RequestSnapshot:
             "committed_context_tokens",
             "allocated_kv_pages",
             "prefill_chunks_committed",
+            "estimated_saved_tokens",
+            "reusable_prefix_tokens",
+            "matched_prefix_tokens",
+            "forced_recompute_tokens",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
@@ -281,6 +292,11 @@ class RequestSnapshot:
             raise IllmError(
                 ErrorCode.INVALID_ARGUMENT,
                 "committed_context_tokens must satisfy 0 <= committed_context_tokens <= prompt_tokens",
+            )
+        if self.reusable_prefix_tokens > self.prompt_tokens:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "reusable_prefix_tokens must satisfy 0 <= reusable_prefix_tokens <= prompt_tokens",
             )
         if self.phase == "DECODING" and self.kv_valid_tokens < self.prompt_tokens:
             raise IllmError(
@@ -293,6 +309,16 @@ class RequestSnapshot:
         payload["reclaimable_handles"] = [
             h.to_dict() if hasattr(h, "to_dict") else h for h in self.reclaimable_handles
         ]
+        if (
+            self.estimated_saved_tokens == 0
+            and self.reusable_prefix_tokens == 0
+            and self.matched_prefix_tokens == 0
+            and self.forced_recompute_tokens == 0
+        ):
+            payload.pop("estimated_saved_tokens", None)
+            payload.pop("reusable_prefix_tokens", None)
+            payload.pop("matched_prefix_tokens", None)
+            payload.pop("forced_recompute_tokens", None)
         return payload
 
 
@@ -308,6 +334,11 @@ class EngineSnapshot:
     preempted: tuple[RequestSnapshot, ...] = ()
     preempt_pending: tuple[RequestSnapshot, ...] = ()
     page_size_tokens: int | None = None
+    prefix_index_mode: str = "none"
+    prefix_index_version: int = 0
+    cached_kv_pages: int = 0
+    evictable_prefix_pages: int = 0
+    evictable_prefix_candidates: tuple[tuple[str, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.snapshot_version) is not int or self.snapshot_version < 0:
@@ -324,6 +355,29 @@ class EngineSnapshot:
             type(self.page_size_tokens) is not int or self.page_size_tokens < 1
         ):
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "page_size_tokens must be a positive integer or None")
+        if self.prefix_index_mode not in SUPPORTED_PREFIX_INDEX_MODES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_index_mode: {self.prefix_index_mode}")
+        for name in ("prefix_index_version", "cached_kv_pages", "evictable_prefix_pages"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise IllmError(ErrorCode.INVALID_ARGUMENT, f"{name} must be nonnegative")
+        if not isinstance(self.evictable_prefix_candidates, tuple):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "evictable_prefix_candidates must be a tuple")
+        for item in self.evictable_prefix_candidates:
+            if (
+                not isinstance(item, tuple)
+                or len(item) != 3
+                or not isinstance(item[0], str)
+                or not item[0]
+                or type(item[1]) is not int
+                or item[1] < 1
+                or type(item[2]) is not int
+                or item[2] < 0
+            ):
+                raise IllmError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "evictable_prefix_candidates entries must be (nonempty_extent_id, positive_pages, nonnegative_lru_seq)",
+                )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -339,6 +393,21 @@ class EngineSnapshot:
         }
         if self.page_size_tokens is not None:
             payload["page_size_tokens"] = self.page_size_tokens
+        if (
+            self.prefix_index_mode != "none"
+            or self.prefix_index_version != 0
+            or self.cached_kv_pages != 0
+            or self.evictable_prefix_pages != 0
+            or bool(self.evictable_prefix_candidates)
+        ):
+            payload["prefix_index_mode"] = self.prefix_index_mode
+            payload["prefix_index_version"] = self.prefix_index_version
+            payload["cached_kv_pages"] = self.cached_kv_pages
+            payload["evictable_prefix_pages"] = self.evictable_prefix_pages
+            payload["evictable_prefix_candidates"] = [
+                [extent_id, num_pages, lru_seq]
+                for extent_id, num_pages, lru_seq in self.evictable_prefix_candidates
+            ]
         return payload
 
     @property
@@ -361,6 +430,10 @@ class StepBudgetV1:
     prefill_mode: str = "full"
     chunk_size_tokens: int | None = None
     decode_reservation_policy: str = "one_token_per_eligible_decode_v1"
+    prefix_index_mode: str = "none"
+    prefix_tiebreak: str = "off"
+    prefix_eviction_policy: str = "none"
+    prefix_cache_max_pages: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("max_step_tokens", "max_prefill_tokens_per_step", "max_active_sequences", "aging_threshold_steps"):
@@ -398,6 +471,54 @@ class StepBudgetV1:
                     ErrorCode.INVALID_ARGUMENT,
                     "chunked prefill_mode requires positive chunk_size_tokens <= max_prefill_tokens_per_step",
                 )
+        if self.prefix_index_mode not in SUPPORTED_PREFIX_INDEX_MODES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_index_mode: {self.prefix_index_mode}")
+        if self.prefix_tiebreak not in SUPPORTED_PREFIX_TIEBREAK_POLICIES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_tiebreak: {self.prefix_tiebreak}")
+        if self.prefix_eviction_policy not in SUPPORTED_PREFIX_EVICTION_POLICIES:
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"unsupported prefix_eviction_policy: {self.prefix_eviction_policy}",
+            )
+        if self.prefix_cache_max_pages is not None and (
+            type(self.prefix_cache_max_pages) is not int or self.prefix_cache_max_pages < 1
+        ):
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "prefix_cache_max_pages must be a positive integer or None",
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        if (
+            self.prefix_index_mode == "none"
+            and self.prefix_tiebreak == "off"
+            and self.prefix_eviction_policy == "none"
+            and self.prefix_cache_max_pages is None
+        ):
+            payload.pop("prefix_index_mode", None)
+            payload.pop("prefix_tiebreak", None)
+            payload.pop("prefix_eviction_policy", None)
+            payload.pop("prefix_cache_max_pages", None)
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixEvictionPlanItem:
+    extent_id: str
+    num_pages: int
+    expected_index_version: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.extent_id, str) or not self.extent_id:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "PrefixEvictionPlanItem extent_id must be nonempty")
+        if type(self.num_pages) is not int or self.num_pages < 1:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "PrefixEvictionPlanItem num_pages must be positive")
+        if type(self.expected_index_version) is not int or self.expected_index_version < 0:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "PrefixEvictionPlanItem expected_index_version must be nonnegative",
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -462,8 +583,15 @@ class SchedulePlanV1:
     mixed_rows: tuple[ChunkRangeSpec, ...] = ()
     decode_reservation: DecodeReservationV1 | None = None
     chunk_policy: ChunkPolicyV1 | None = None
+    prefix_index_mode: str = "none"
+    prefix_tiebreak: str = "off"
+    prefix_eviction_intents: tuple[PrefixEvictionPlanItem, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.prefix_index_mode not in SUPPORTED_PREFIX_INDEX_MODES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_index_mode: {self.prefix_index_mode}")
+        if self.prefix_tiebreak not in SUPPORTED_PREFIX_TIEBREAK_POLICIES:
+            raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported prefix_tiebreak: {self.prefix_tiebreak}")
         if not self.plan_digest:
             payload: dict[str, Any] = {
                 "schema_version": self.schema_version,
@@ -490,6 +618,16 @@ class SchedulePlanV1:
                     None if self.decode_reservation is None else self.decode_reservation.to_dict()
                 )
                 payload["chunk_policy"] = None if self.chunk_policy is None else self.chunk_policy.to_dict()
+            if (
+                self.prefix_index_mode != "none"
+                or self.prefix_tiebreak != "off"
+                or bool(self.prefix_eviction_intents)
+            ):
+                payload["prefix_index_mode"] = self.prefix_index_mode
+                payload["prefix_tiebreak"] = self.prefix_tiebreak
+                payload["prefix_eviction_intents"] = [
+                    item.to_dict() for item in self.prefix_eviction_intents
+                ]
             object.__setattr__(self, "plan_digest", sha256_json(payload))
 
     @property
@@ -523,6 +661,16 @@ class SchedulePlanV1:
                 None if self.decode_reservation is None else self.decode_reservation.to_dict()
             )
             result["chunk_policy"] = None if self.chunk_policy is None else self.chunk_policy.to_dict()
+        if (
+            self.prefix_index_mode != "none"
+            or self.prefix_tiebreak != "off"
+            or bool(self.prefix_eviction_intents)
+        ):
+            result["prefix_index_mode"] = self.prefix_index_mode
+            result["prefix_tiebreak"] = self.prefix_tiebreak
+            result["prefix_eviction_intents"] = [
+                item.to_dict() for item in self.prefix_eviction_intents
+            ]
         return result
 
 
@@ -545,6 +693,34 @@ class Scheduler:
             reclaimable_handles=req.reclaimable_handles,
         )
 
+    @staticmethod
+    def _order_queue(items: list[RequestSnapshot], budget: StepBudgetV1) -> list[RequestSnapshot]:
+        if budget.scheduler_policy == "fcfs_aging_v1":
+            if budget.prefix_tiebreak == "prefix_tiebreak_v1":
+                return sorted(
+                    items,
+                    key=lambda item: (
+                        0 if item.waiting_steps >= budget.aging_threshold_steps else 1,
+                        0 if item.waiting_steps >= budget.aging_threshold_steps else -item.estimated_saved_tokens,
+                        item.enqueue_seq_no,
+                        item.request_id,
+                    ),
+                )
+            return sorted(
+                items,
+                key=lambda item: (
+                    -int(item.waiting_steps >= budget.aging_threshold_steps),
+                    item.enqueue_seq_no,
+                    item.request_id,
+                ),
+            )
+        if budget.prefix_tiebreak == "prefix_tiebreak_v1":
+            return sorted(
+                items,
+                key=lambda item: (-item.estimated_saved_tokens, item.enqueue_seq_no, item.request_id),
+            )
+        return sorted(items, key=lambda item: (item.enqueue_seq_no, item.request_id))
+
     def plan(self, snapshot: EngineSnapshot, budget: StepBudgetV1) -> SchedulePlanV1:
         if not isinstance(snapshot, EngineSnapshot) or not isinstance(budget, StepBudgetV1):
             raise IllmError(ErrorCode.INVALID_ARGUMENT, "Scheduler.plan requires EngineSnapshot and StepBudgetV1")
@@ -555,12 +731,15 @@ class Scheduler:
         prefill_tokens_used = 0
         free_slots = snapshot.free_contiguous_slots
         free_pages = snapshot.free_kv_pages
+        page_size = snapshot.page_size_tokens
         held_active_count = len(snapshot.active_decode) + len(snapshot.preempt_pending)
 
         decode_ids: list[str] = []
         decode_queries: list[int] = []
         prefill_ids: list[str] = []
         prefill_queries: list[int] = []
+        selected_decode_reqs: list[RequestSnapshot] = []
+        selected_prefill_records: list[tuple[RequestSnapshot, bool, int, int]] = []
         decisions: list[DecisionRecord] = []
 
         for req in snapshot.preempt_pending:
@@ -602,24 +781,60 @@ class Scheduler:
             else:
                 eligible_waiting.append(req)
 
-        def _order_queue(items: list[RequestSnapshot]) -> list[RequestSnapshot]:
-            if budget.scheduler_policy == "fcfs_aging_v1":
-                return sorted(
-                    items,
-                    key=lambda item: (
-                        -int(item.waiting_steps >= budget.aging_threshold_steps),
-                        item.enqueue_seq_no,
-                        item.request_id,
-                    ),
-                )
-            return sorted(items, key=lambda item: (item.enqueue_seq_no, item.request_id))
+        ordered_preempted = self._order_queue(eligible_preempted, budget)
+        ordered_waiting = self._order_queue(eligible_waiting, budget)
 
-        ordered_preempted = _order_queue(eligible_preempted)
-        ordered_waiting = _order_queue(eligible_waiting)
+        remaining_evictable = (
+            sorted(snapshot.evictable_prefix_candidates, key=lambda item: (item[2], item[0]))
+            if budget.prefix_eviction_policy == "lru_leaf_v1" and free_pages is not None
+            else []
+        )
+        prefix_eviction_intents: list[PrefixEvictionPlanItem] = []
+
+        def _evict_prefix_for_deficit(deficit_pages: int) -> int:
+            nonlocal free_pages
+            if (
+                deficit_pages <= 0
+                or free_pages is None
+                or budget.prefix_eviction_policy != "lru_leaf_v1"
+                or not remaining_evictable
+            ):
+                return 0
+            evicted = 0
+            while evicted < deficit_pages and remaining_evictable:
+                extent_id, num_pages, _lru_seq = remaining_evictable.pop(0)
+                prefix_eviction_intents.append(
+                    PrefixEvictionPlanItem(
+                        extent_id=extent_id,
+                        num_pages=num_pages,
+                        expected_index_version=snapshot.prefix_index_version,
+                    )
+                )
+                free_pages += num_pages
+                evicted += num_pages
+            return evicted
+
+        def _full_req_query_and_pages(req: RequestSnapshot) -> tuple[int, int, int]:
+            if budget.prefix_index_mode == "radix" and req.reusable_prefix_tokens > 0:
+                eff_committed = max(req.committed_context_tokens, req.reusable_prefix_tokens)
+                q_len = req.prompt_tokens - eff_committed
+                if page_size is not None:
+                    reused_pages = req.reusable_prefix_tokens // page_size
+                    req_pages = max(0, math.ceil(req.prompt_tokens / page_size) - reused_pages)
+                else:
+                    req_pages = req.required_kv_pages
+                return eff_committed, q_len, req_pages
+            return 0, req.prompt_tokens, req.required_kv_pages
 
         preemption_intents: list[PreemptionIntentV1] = []
         preemption_selection: PreemptionSelectionResult | None = None
         selected_victim_ids: set[str] = set()
+
+        if free_pages is not None:
+            decode_runnable = [req for req in eligible_decode_all if not req.stepped_this_cycle]
+            needed_decode_pages = sum(1 for req in decode_runnable if req.needs_decode_page)
+            if needed_decode_pages > free_pages:
+                _evict_prefix_for_deficit(needed_decode_pages - free_pages)
 
         if budget.preemption_mode == "recompute" and free_pages is not None:
             policy = PreemptionPolicy(
@@ -696,43 +911,49 @@ class Scheduler:
             if not preemption_intents and preemption_selection is None:
                 has_runnable_decode = any(not req.stepped_this_cycle for req in eligible_decode_all)
                 for req in ordered_preempted:
-                    if req.prompt_tokens > budget.max_prefill_tokens_per_step:
+                    _start_tok, q_len, req_pages = _full_req_query_and_pages(req)
+                    if q_len < 1 or q_len > budget.max_prefill_tokens_per_step:
                         continue
-                    if req.required_kv_pages > free_pages and (
+                    if req_pages > free_pages and (
                         req.waiting_steps >= budget.aging_threshold_steps
                         or not budget.decode_protection
                         or not has_runnable_decode
                     ):
-                        deficit = req.required_kv_pages - free_pages
-                        sel = policy.select_victims(
-                            candidates,
-                            required_pages=deficit,
-                            reason="PREEMPTED_RESUME_KV_PRESSURE",
-                        )
-                        preemption_selection = sel
-                        if sel.satisfied:
-                            preemption_intents = list(sel.selected_intents)
-                            selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
-                        break
+                        _evict_prefix_for_deficit(req_pages - free_pages)
+                        if req_pages > free_pages:
+                            deficit = req_pages - free_pages
+                            sel = policy.select_victims(
+                                candidates,
+                                required_pages=deficit,
+                                reason="PREEMPTED_RESUME_KV_PRESSURE",
+                            )
+                            preemption_selection = sel
+                            if sel.satisfied:
+                                preemption_intents = list(sel.selected_intents)
+                                selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
+                            break
 
             if not preemption_intents and preemption_selection is None:
                 for req in ordered_waiting:
-                    if req.prompt_tokens > budget.max_prefill_tokens_per_step:
+                    _start_tok, q_len, req_pages = _full_req_query_and_pages(req)
+                    if q_len < 1 or q_len > budget.max_prefill_tokens_per_step:
                         continue
-                    if req.required_kv_pages > free_pages and (
+                    if req_pages > free_pages and (
                         req.waiting_steps >= budget.aging_threshold_steps or not budget.decode_protection
                     ):
-                        deficit = req.required_kv_pages - free_pages
-                        sel = policy.select_victims(
-                            candidates,
-                            required_pages=deficit,
-                            reason="AGED_WAITING_KV_PRESSURE",
-                        )
-                        preemption_selection = sel
-                        if sel.satisfied:
-                            preemption_intents = list(sel.selected_intents)
-                            selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
-                        break
+                        _evict_prefix_for_deficit(req_pages - free_pages)
+                        if req_pages > free_pages:
+                            deficit = req_pages - free_pages
+                            sel = policy.select_victims(
+                                candidates,
+                                required_pages=deficit,
+                                reason="AGED_WAITING_KV_PRESSURE",
+                            )
+                            preemption_selection = sel
+                            if sel.satisfied:
+                                preemption_intents = list(sel.selected_intents)
+                                selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
+                            break
 
         eligible_decode: list[RequestSnapshot] = []
         for req in eligible_decode_all:
@@ -785,6 +1006,7 @@ class Scheduler:
                 tokens_used += 1
                 decode_ids.append(req.request_id)
                 decode_queries.append(1)
+                selected_decode_reqs.append(req)
                 decisions.append(
                     DecisionRecord(
                         req.request_id,
@@ -808,13 +1030,30 @@ class Scheduler:
                 if skip_aged and is_aged:
                     continue
 
-                q_len = req.prompt_tokens
+                start_tok, q_len, req_pages = _full_req_query_and_pages(req)
+                if q_len < 1:
+                    decisions.append(
+                        DecisionRecord(req.request_id, False, None, DecisionReasonV1.DEFERRED_TOKEN_BUDGET.value, 0)
+                    )
+                    if preempted_blocked_reason is None:
+                        preempted_blocked_reason = DecisionReasonV1.DEFERRED_TOKEN_BUDGET.value
+                    continue
+                if (
+                    free_pages is not None
+                    and free_pages < req_pages
+                    and held_active_count < budget.max_active_sequences
+                    and (req.has_contiguous_slot or free_slots >= 1)
+                    and prefill_tokens_used + q_len <= budget.max_prefill_tokens_per_step
+                    and tokens_used + q_len <= budget.max_step_tokens
+                ):
+                    _evict_prefix_for_deficit(req_pages - free_pages)
+
                 defer_reason: str | None = None
                 if held_active_count >= budget.max_active_sequences:
                     defer_reason = DecisionReasonV1.DEFERRED_MAX_SEQUENCES.value
                 elif not req.has_contiguous_slot and free_slots < 1:
                     defer_reason = DecisionReasonV1.DEFERRED_CONTIGUOUS_CAPACITY.value
-                elif free_pages is not None and free_pages < req.required_kv_pages:
+                elif free_pages is not None and free_pages < req_pages:
                     defer_reason = kv_defer_reason
                 elif prefill_tokens_used + q_len > budget.max_prefill_tokens_per_step:
                     defer_reason = DecisionReasonV1.DEFERRED_PREFILL_LIMIT.value
@@ -833,9 +1072,10 @@ class Scheduler:
                     free_slots -= 1
                 held_active_count += 1
                 if free_pages is not None:
-                    free_pages -= req.required_kv_pages
+                    free_pages -= req_pages
                 prefill_ids.append(req.request_id)
                 prefill_queries.append(q_len)
+                selected_prefill_records.append((req, True, start_tok, q_len))
                 selected_reason = (
                     DecisionReasonV1.SELECTED_RECOMPUTE_AGING.value
                     if is_aged
@@ -859,13 +1099,28 @@ class Scheduler:
                     decisions.append(DecisionRecord(req.request_id, False, None, aged_blocked_reason, 0))
                     continue
 
-                q_len = req.prompt_tokens
+                start_tok, q_len, req_pages = _full_req_query_and_pages(req)
+                if q_len < 1:
+                    decisions.append(
+                        DecisionRecord(req.request_id, False, None, DecisionReasonV1.DEFERRED_TOKEN_BUDGET.value, 0)
+                    )
+                    continue
+                if (
+                    free_pages is not None
+                    and free_pages < req_pages
+                    and held_active_count < budget.max_active_sequences
+                    and (req.has_contiguous_slot or free_slots >= 1)
+                    and prefill_tokens_used + q_len <= budget.max_prefill_tokens_per_step
+                    and tokens_used + q_len <= budget.max_step_tokens
+                ):
+                    _evict_prefix_for_deficit(req_pages - free_pages)
+
                 defer_reason: str | None = None
                 if held_active_count >= budget.max_active_sequences:
                     defer_reason = DecisionReasonV1.DEFERRED_MAX_SEQUENCES.value
                 elif not req.has_contiguous_slot and free_slots < 1:
                     defer_reason = DecisionReasonV1.DEFERRED_CONTIGUOUS_CAPACITY.value
-                elif free_pages is not None and free_pages < req.required_kv_pages:
+                elif free_pages is not None and free_pages < req_pages:
                     defer_reason = kv_defer_reason
                 elif prefill_tokens_used + q_len > budget.max_prefill_tokens_per_step:
                     defer_reason = DecisionReasonV1.DEFERRED_PREFILL_LIMIT.value
@@ -887,9 +1142,10 @@ class Scheduler:
                     free_slots -= 1
                     held_active_count += 1
                 if free_pages is not None:
-                    free_pages -= req.required_kv_pages
+                    free_pages -= req_pages
                 prefill_ids.append(req.request_id)
                 prefill_queries.append(q_len)
+                selected_prefill_records.append((req, False, start_tok, q_len))
                 selected_reason = (
                     DecisionReasonV1.SELECTED_AGING.value if is_aged else DecisionReasonV1.SELECTED_FCFS.value
                 )
@@ -905,6 +1161,85 @@ class Scheduler:
             _schedule_decode()
             _schedule_preempted(skip_aged=True)
             _schedule_waiting(skip_aged=True)
+
+        any_prefix_reuse = budget.prefix_index_mode == "radix" and any(
+            req.reusable_prefix_tokens > 0 for req, _, _, _ in selected_prefill_records
+        )
+        if any_prefix_reuse:
+            mixed_rows_full: list[ChunkRangeSpec] = []
+            for req in selected_decode_reqs:
+                start_tok = req.kv_valid_tokens if req.kv_valid_tokens >= 1 else req.prompt_tokens
+                mixed_rows_full.append(
+                    ChunkRangeSpec(
+                        request_id=req.request_id,
+                        row_type="decode",
+                        start_token=start_tok,
+                        query_len=1,
+                        end_token=start_tok + 1,
+                        total_prefill_tokens=start_tok + 1,
+                        is_final_chunk=True,
+                        is_recompute=False,
+                        expected_request_generation=req.request_generation,
+                        expected_table_version=req.expected_table_version,
+                    )
+                )
+            for req, is_recomp, start_tok, q_len in selected_prefill_records:
+                mixed_rows_full.append(
+                    ChunkRangeSpec(
+                        request_id=req.request_id,
+                        row_type="recompute" if is_recomp else "prefill",
+                        start_token=start_tok,
+                        query_len=q_len,
+                        end_token=req.prompt_tokens,
+                        total_prefill_tokens=req.prompt_tokens,
+                        is_final_chunk=True,
+                        is_recompute=is_recomp,
+                        expected_request_generation=req.request_generation,
+                        expected_table_version=req.expected_table_version,
+                    )
+                )
+            mixed_group_full = (
+                ExecutionGroupSpec(
+                    group_id=f"step-{snapshot.step_id}-mixed",
+                    kind="mixed",
+                    request_ids=tuple(row.request_id for row in mixed_rows_full),
+                    query_tokens_per_request=tuple(row.query_len for row in mixed_rows_full),
+                    total_compute_tokens=tokens_used,
+                )
+                if mixed_rows_full
+                else None
+            )
+            final_decisions = [
+                DecisionRecord(
+                    rec.request_id,
+                    rec.selected,
+                    "mixed" if (rec.selected and rec.group_kind is not None) else rec.group_kind,
+                    rec.reason,
+                    rec.compute_tokens,
+                )
+                for rec in decisions
+            ]
+            ordered_decisions = tuple(sorted(final_decisions, key=lambda item: item.request_id))
+            return SchedulePlanV1(
+                schema_version=1,
+                policy=budget.scheduler_policy,
+                snapshot_version=snapshot.snapshot_version,
+                step_id=snapshot.step_id,
+                decode_group=None,
+                prefill_group=None,
+                decisions=ordered_decisions,
+                budget_tokens_used=tokens_used,
+                prefill_tokens_used=prefill_tokens_used,
+                active_sequences_planned=len(mixed_rows_full),
+                preemption_intents=tuple(preemption_intents),
+                preemption_selection=preemption_selection,
+                prefill_mode="full",
+                mixed_group=mixed_group_full,
+                mixed_rows=tuple(mixed_rows_full),
+                prefix_index_mode=budget.prefix_index_mode,
+                prefix_tiebreak=budget.prefix_tiebreak,
+                prefix_eviction_intents=tuple(prefix_eviction_intents),
+            )
 
         decode_group = (
             ExecutionGroupSpec(
@@ -942,6 +1277,9 @@ class Scheduler:
             active_sequences_planned=len(decode_ids) + len(prefill_ids),
             preemption_intents=tuple(preemption_intents),
             preemption_selection=preemption_selection,
+            prefix_index_mode=budget.prefix_index_mode,
+            prefix_tiebreak=budget.prefix_tiebreak,
+            prefix_eviction_intents=tuple(prefix_eviction_intents),
         )
 
     def _plan_chunked(self, snapshot: EngineSnapshot, budget: StepBudgetV1) -> SchedulePlanV1:
@@ -1006,33 +1344,67 @@ class Scheduler:
             else:
                 eligible_waiting.append(req)
 
-        def _order_queue(items: list[RequestSnapshot]) -> list[RequestSnapshot]:
-            if budget.scheduler_policy == "fcfs_aging_v1":
-                return sorted(
-                    items,
-                    key=lambda item: (
-                        -int(item.waiting_steps >= budget.aging_threshold_steps),
-                        item.enqueue_seq_no,
-                        item.request_id,
-                    ),
-                )
-            return sorted(items, key=lambda item: (item.enqueue_seq_no, item.request_id))
+        ordered_active_recomputing = self._order_queue(active_recomputing_raw, budget)
+        ordered_active_prefilling = self._order_queue(active_prefilling_raw, budget)
+        ordered_preempted = self._order_queue(eligible_preempted, budget)
+        ordered_waiting = self._order_queue(eligible_waiting, budget)
 
-        ordered_active_recomputing = _order_queue(active_recomputing_raw)
-        ordered_active_prefilling = _order_queue(active_prefilling_raw)
-        ordered_preempted = _order_queue(eligible_preempted)
-        ordered_waiting = _order_queue(eligible_waiting)
+        def _eff_committed(req: RequestSnapshot) -> int:
+            if budget.prefix_index_mode == "radix":
+                return max(req.committed_context_tokens, req.reusable_prefix_tokens)
+            return req.committed_context_tokens
+
+        def _eff_allocated(req: RequestSnapshot) -> int:
+            if budget.prefix_index_mode == "radix" and page_size is not None:
+                return max(req.allocated_kv_pages, req.reusable_prefix_tokens // page_size)
+            return req.allocated_kv_pages
 
         in_progress_reserved_by_id: dict[str, int] = {}
         if free_pages is not None and page_size is not None:
             for req in (*ordered_active_recomputing, *ordered_active_prefilling):
                 needed_total = math.ceil(req.prompt_tokens / page_size)
-                in_progress_reserved_by_id[req.request_id] = max(0, needed_total - req.allocated_kv_pages)
+                in_progress_reserved_by_id[req.request_id] = max(0, needed_total - _eff_allocated(req))
         in_progress_reserved_pages = sum(in_progress_reserved_by_id.values())
+
+        remaining_evictable = (
+            sorted(snapshot.evictable_prefix_candidates, key=lambda item: (item[2], item[0]))
+            if budget.prefix_eviction_policy == "lru_leaf_v1" and free_pages is not None
+            else []
+        )
+        prefix_eviction_intents: list[PrefixEvictionPlanItem] = []
+
+        def _evict_prefix_for_deficit(deficit_pages: int) -> int:
+            nonlocal free_pages
+            if (
+                deficit_pages <= 0
+                or free_pages is None
+                or budget.prefix_eviction_policy != "lru_leaf_v1"
+                or not remaining_evictable
+            ):
+                return 0
+            evicted = 0
+            while evicted < deficit_pages and remaining_evictable:
+                extent_id, num_pages, _lru_seq = remaining_evictable.pop(0)
+                prefix_eviction_intents.append(
+                    PrefixEvictionPlanItem(
+                        extent_id=extent_id,
+                        num_pages=num_pages,
+                        expected_index_version=snapshot.prefix_index_version,
+                    )
+                )
+                free_pages += num_pages
+                evicted += num_pages
+            return evicted
 
         preemption_intents: list[PreemptionIntentV1] = []
         preemption_selection: PreemptionSelectionResult | None = None
         selected_victim_ids: set[str] = set()
+
+        if free_pages is not None:
+            decode_runnable = [req for req in eligible_decode_all if not req.stepped_this_cycle]
+            needed_decode_pages = sum(1 for req in decode_runnable if req.needs_decode_page)
+            if needed_decode_pages > free_pages:
+                _evict_prefix_for_deficit(needed_decode_pages - free_pages)
 
         if budget.preemption_mode == "recompute" and free_pages is not None:
             policy = PreemptionPolicy(
@@ -1112,27 +1484,31 @@ class Scheduler:
                     *((req, False) for req in ordered_active_prefilling),
                 ]
                 for req, is_recomp in in_progress_reqs:
-                    if req.committed_context_tokens >= req.prompt_tokens:
+                    eff_committed = _eff_committed(req)
+                    eff_allocated = _eff_allocated(req)
+                    if eff_committed >= req.prompt_tokens:
                         continue
                     if page_size is not None:
                         min_needed = max(
                             0,
-                            math.ceil((req.committed_context_tokens + 1) / page_size) - req.allocated_kv_pages,
+                            math.ceil((eff_committed + 1) / page_size) - eff_allocated,
                         )
                     else:
-                        min_needed = 1 if (req.allocated_kv_pages == 0 and free_pages == 0) else 0
+                        min_needed = 1 if (eff_allocated == 0 and free_pages == 0) else 0
                     if min_needed > free_pages:
-                        deficit = min_needed - free_pages
-                        sel = policy.select_victims(
-                            candidates,
-                            required_pages=deficit,
-                            reason="PREEMPTED_RESUME_KV_PRESSURE" if is_recomp else "IN_PROGRESS_PREFILL_KV_PRESSURE",
-                        )
-                        preemption_selection = sel
-                        if sel.satisfied:
-                            preemption_intents = list(sel.selected_intents)
-                            selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
-                        break
+                        _evict_prefix_for_deficit(min_needed - free_pages)
+                        if min_needed > free_pages:
+                            deficit = min_needed - free_pages
+                            sel = policy.select_victims(
+                                candidates,
+                                required_pages=deficit,
+                                reason="PREEMPTED_RESUME_KV_PRESSURE" if is_recomp else "IN_PROGRESS_PREFILL_KV_PRESSURE",
+                            )
+                            preemption_selection = sel
+                            if sel.satisfied:
+                                preemption_intents = list(sel.selected_intents)
+                                selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
+                            break
 
             # 3. Higher-priority PREEMPTED or aged WAITING admission pressure
             if not preemption_intents and preemption_selection is None:
@@ -1144,8 +1520,30 @@ class Scheduler:
                         or not has_runnable_decode
                     ):
                         if page_size is not None:
-                            if free_pages < in_progress_reserved_pages + 1:
-                                deficit = (in_progress_reserved_pages + 1) - free_pages
+                            eff_committed = _eff_committed(req)
+                            eff_allocated = _eff_allocated(req)
+                            min_for_req = max(
+                                0,
+                                math.ceil((eff_committed + 1) / page_size) - eff_allocated,
+                            )
+                            if free_pages < in_progress_reserved_pages + min_for_req:
+                                _evict_prefix_for_deficit((in_progress_reserved_pages + min_for_req) - free_pages)
+                                if free_pages < in_progress_reserved_pages + min_for_req:
+                                    deficit = (in_progress_reserved_pages + min_for_req) - free_pages
+                                    sel = policy.select_victims(
+                                        candidates,
+                                        required_pages=deficit,
+                                        reason="PREEMPTED_RESUME_KV_PRESSURE",
+                                    )
+                                    preemption_selection = sel
+                                    if sel.satisfied:
+                                        preemption_intents = list(sel.selected_intents)
+                                        selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
+                                    break
+                        elif req.required_kv_pages > free_pages:
+                            _evict_prefix_for_deficit(req.required_kv_pages - free_pages)
+                            if req.required_kv_pages > free_pages:
+                                deficit = req.required_kv_pages - free_pages
                                 sel = policy.select_victims(
                                     candidates,
                                     required_pages=deficit,
@@ -1156,18 +1554,6 @@ class Scheduler:
                                     preemption_intents = list(sel.selected_intents)
                                     selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
                                 break
-                        elif req.required_kv_pages > free_pages:
-                            deficit = req.required_kv_pages - free_pages
-                            sel = policy.select_victims(
-                                candidates,
-                                required_pages=deficit,
-                                reason="PREEMPTED_RESUME_KV_PRESSURE",
-                            )
-                            preemption_selection = sel
-                            if sel.satisfied:
-                                preemption_intents = list(sel.selected_intents)
-                                selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
-                            break
 
             if not preemption_intents and preemption_selection is None:
                 for req in ordered_waiting:
@@ -1175,8 +1561,30 @@ class Scheduler:
                         req.waiting_steps >= budget.aging_threshold_steps or not budget.decode_protection
                     ) and held_active_count < budget.max_active_sequences:
                         if page_size is not None:
-                            if free_pages < in_progress_reserved_pages + 1:
-                                deficit = (in_progress_reserved_pages + 1) - free_pages
+                            eff_committed = _eff_committed(req)
+                            eff_allocated = _eff_allocated(req)
+                            min_for_req = max(
+                                0,
+                                math.ceil((eff_committed + 1) / page_size) - eff_allocated,
+                            )
+                            if free_pages < in_progress_reserved_pages + min_for_req:
+                                _evict_prefix_for_deficit((in_progress_reserved_pages + min_for_req) - free_pages)
+                                if free_pages < in_progress_reserved_pages + min_for_req:
+                                    deficit = (in_progress_reserved_pages + min_for_req) - free_pages
+                                    sel = policy.select_victims(
+                                        candidates,
+                                        required_pages=deficit,
+                                        reason="AGED_WAITING_KV_PRESSURE",
+                                    )
+                                    preemption_selection = sel
+                                    if sel.satisfied:
+                                        preemption_intents = list(sel.selected_intents)
+                                        selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
+                                    break
+                        elif req.required_kv_pages > free_pages:
+                            _evict_prefix_for_deficit(req.required_kv_pages - free_pages)
+                            if req.required_kv_pages > free_pages:
+                                deficit = req.required_kv_pages - free_pages
                                 sel = policy.select_victims(
                                     candidates,
                                     required_pages=deficit,
@@ -1187,18 +1595,6 @@ class Scheduler:
                                     preemption_intents = list(sel.selected_intents)
                                     selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
                                 break
-                        elif req.required_kv_pages > free_pages:
-                            deficit = req.required_kv_pages - free_pages
-                            sel = policy.select_victims(
-                                candidates,
-                                required_pages=deficit,
-                                reason="AGED_WAITING_KV_PRESSURE",
-                            )
-                            preemption_selection = sel
-                            if sel.satisfied:
-                                preemption_intents = list(sel.selected_intents)
-                                selected_victim_ids.update(intent.request_id for intent in sel.selected_intents)
-                            break
 
         eligible_decode: list[RequestSnapshot] = []
         for req in eligible_decode_all:
@@ -1218,7 +1614,9 @@ class Scheduler:
         )
 
         def _can_fit_one_token(req: RequestSnapshot, *, is_new_admission: bool) -> bool:
-            if req.prompt_tokens - req.committed_context_tokens < 1:
+            eff_committed = _eff_committed(req)
+            eff_allocated = _eff_allocated(req)
+            if req.prompt_tokens - eff_committed < 1:
                 return False
             if is_new_admission:
                 if held_active_count >= budget.max_active_sequences:
@@ -1229,7 +1627,7 @@ class Scheduler:
                 if page_size is not None:
                     min_pages = max(
                         0,
-                        math.ceil((req.committed_context_tokens + 1) / page_size) - req.allocated_kv_pages,
+                        math.ceil((eff_committed + 1) / page_size) - eff_allocated,
                     )
                     usable = max(0, free_pages - in_progress_reserved_pages) if is_new_admission else free_pages
                     if usable < min_pages or (min_pages > 0 and free_pages == 0):
@@ -1237,7 +1635,7 @@ class Scheduler:
                 else:
                     if is_new_admission and free_pages < req.required_kv_pages:
                         return False
-                    if not is_new_admission and free_pages == 0 and req.allocated_kv_pages == 0:
+                    if not is_new_admission and free_pages == 0 and eff_allocated == 0:
                         return False
             return True
 
@@ -1328,7 +1726,9 @@ class Scheduler:
                     decisions.append(DecisionRecord(req.request_id, False, None, aged_blocked_reason, 0))
                     continue
 
-                remaining_prompt = req.prompt_tokens - req.committed_context_tokens
+                eff_committed = _eff_committed(req)
+                eff_allocated = _eff_allocated(req)
+                remaining_prompt = req.prompt_tokens - eff_committed
                 if remaining_prompt < 1:
                     decisions.append(
                         DecisionRecord(req.request_id, False, None, DecisionReasonV1.DEFERRED_TOKEN_BUDGET.value, 0)
@@ -1341,6 +1741,10 @@ class Scheduler:
                 elif is_new_admission and not req.has_contiguous_slot and free_slots < 1:
                     defer_reason = DecisionReasonV1.DEFERRED_CONTIGUOUS_CAPACITY.value
 
+                remaining_step_budget = budget.max_step_tokens - tokens_used
+                remaining_prefill_limit = budget.max_prefill_tokens_per_step - prefill_tokens_used
+                remaining_prefill_budget = min(remaining_step_budget, remaining_prefill_limit)
+
                 usable_pages = 0
                 if defer_reason is None and free_pages is not None:
                     if page_size is not None:
@@ -1349,19 +1753,46 @@ class Scheduler:
                             if is_new_admission
                             else free_pages
                         )
-                        min_total_pages = math.ceil((req.committed_context_tokens + 1) / page_size)
-                        min_additional = max(0, min_total_pages - req.allocated_kv_pages)
+                        if (
+                            remaining_step_budget > 0
+                            and remaining_prefill_limit > 0
+                            and budget.prefix_eviction_policy == "lru_leaf_v1"
+                            and remaining_evictable
+                        ):
+                            desired_q = min(chunk_size, remaining_prompt, remaining_prefill_budget)
+                            desired_total = math.ceil((eff_committed + desired_q) / page_size)
+                            desired_add = max(0, desired_total - eff_allocated)
+                            if usable_pages < desired_add or (desired_add > 0 and free_pages == 0):
+                                deficit = max(
+                                    desired_add - usable_pages,
+                                    1 if (desired_add > 0 and free_pages == 0) else 0,
+                                )
+                                _evict_prefix_for_deficit(deficit)
+                                usable_pages = (
+                                    max(0, free_pages - in_progress_reserved_pages)
+                                    if is_new_admission
+                                    else free_pages
+                                )
+                        min_total_pages = math.ceil((eff_committed + 1) / page_size)
+                        min_additional = max(0, min_total_pages - eff_allocated)
                         if usable_pages < min_additional or (min_additional > 0 and free_pages == 0):
                             defer_reason = kv_defer_reason
                     else:
+                        if (
+                            remaining_step_budget > 0
+                            and remaining_prefill_limit > 0
+                            and budget.prefix_eviction_policy == "lru_leaf_v1"
+                            and remaining_evictable
+                        ):
+                            if is_new_admission and free_pages < req.required_kv_pages:
+                                _evict_prefix_for_deficit(req.required_kv_pages - free_pages)
+                            elif not is_new_admission and free_pages == 0 and eff_allocated == 0:
+                                _evict_prefix_for_deficit(1)
                         if is_new_admission and free_pages < req.required_kv_pages:
                             defer_reason = kv_defer_reason
-                        elif not is_new_admission and free_pages == 0 and req.allocated_kv_pages == 0:
+                        elif not is_new_admission and free_pages == 0 and eff_allocated == 0:
                             defer_reason = kv_defer_reason
 
-                remaining_step_budget = budget.max_step_tokens - tokens_used
-                remaining_prefill_limit = budget.max_prefill_tokens_per_step - prefill_tokens_used
-                remaining_prefill_budget = min(remaining_step_budget, remaining_prefill_limit)
                 if defer_reason is None:
                     if remaining_step_budget <= 0:
                         defer_reason = DecisionReasonV1.DEFERRED_TOKEN_BUDGET.value
@@ -1373,17 +1804,17 @@ class Scheduler:
                 if defer_reason is None:
                     q_len = min(chunk_size, remaining_prompt, remaining_prefill_budget)
                     if free_pages is not None and page_size is not None:
-                        needed_total_pages = math.ceil((req.committed_context_tokens + q_len) / page_size)
-                        additional_pages = max(0, needed_total_pages - req.allocated_kv_pages)
+                        needed_total_pages = math.ceil((eff_committed + q_len) / page_size)
+                        additional_pages = max(0, needed_total_pages - eff_allocated)
                         if usable_pages < additional_pages:
                             max_fit_tokens = (
-                                (req.allocated_kv_pages + usable_pages) * page_size
-                                - req.committed_context_tokens
+                                (eff_allocated + usable_pages) * page_size
+                                - eff_committed
                             )
                             if max_fit_tokens >= 1:
                                 q_len = min(q_len, max_fit_tokens)
-                                needed_total_pages = math.ceil((req.committed_context_tokens + q_len) / page_size)
-                                additional_pages = max(0, needed_total_pages - req.allocated_kv_pages)
+                                needed_total_pages = math.ceil((eff_committed + q_len) / page_size)
+                                additional_pages = max(0, needed_total_pages - eff_allocated)
                             else:
                                 defer_reason = kv_defer_reason
 
@@ -1411,12 +1842,12 @@ class Scheduler:
                             in_progress_reserved_pages -= dec
                         else:
                             new_total_pages = math.ceil(req.prompt_tokens / page_size)
-                            new_rem = max(0, new_total_pages - (req.allocated_kv_pages + additional_pages))
+                            new_rem = max(0, new_total_pages - (eff_allocated + additional_pages))
                             in_progress_reserved_pages += new_rem
                     elif is_new_admission:
                         free_pages = max(0, free_pages - req.required_kv_pages)
 
-                start_tok = req.committed_context_tokens
+                start_tok = eff_committed
                 end_tok = start_tok + q_len
                 mixed_rows.append(
                     ChunkRangeSpec(
@@ -1476,7 +1907,7 @@ class Scheduler:
 
             fairness_floor = 0
             if aged_candidate is not None and budget.max_step_tokens - runnable_decode_count < 1:
-                aged_remaining = aged_candidate.prompt_tokens - aged_candidate.committed_context_tokens
+                aged_remaining = aged_candidate.prompt_tokens - _eff_committed(aged_candidate)
                 fairness_floor = (
                     1
                     if budget.max_step_tokens == 1
@@ -1583,4 +2014,7 @@ class Scheduler:
             mixed_rows=tuple(mixed_rows),
             decode_reservation=decode_reservation,
             chunk_policy=chunk_policy,
+            prefix_index_mode=budget.prefix_index_mode,
+            prefix_tiebreak=budget.prefix_tiebreak,
+            prefix_eviction_intents=tuple(prefix_eviction_intents),
         )
