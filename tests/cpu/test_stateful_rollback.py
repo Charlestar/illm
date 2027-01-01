@@ -11,6 +11,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,12 +19,12 @@ from typing import Any, Callable, Mapping
 
 import pytest
 
-from illm import __version__
 from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
 from illm.capture.reference import ReferenceCaptureBundle
 from illm.capture.streaming import StreamingCaptureBundle
 from illm.domain.errors import IllmError
-from illm.reference_qualification import BASE_LOCKS, _source_provenance
+import illm.engine.streaming as streaming_engine
+from illm.reference_qualification import BASE_LOCKS, BOOTSTRAP_FILES, PROJECT_FILES, _source_provenance
 from illm.reference_release import _state as _old_bundle_state
 import illm.stateful_rollback as rollback
 
@@ -46,6 +47,20 @@ def _seal(root: Path, report: dict[str, Any]) -> None:
     _write(root / "rollback-report.json", report)
     _write(root / "checksums.json", rollback.portable_stateful_rollback_inventory(root))
     (root / "COMPLETE").write_text(report["report_digest"] + "\n", encoding="ascii")
+
+
+def _isolated_v02_source(source: Path, runtime_id: str, *, version: str = "0.2.0.dev0") -> Path:
+    for name in (*PROJECT_FILES, *BOOTSTRAP_FILES, f"runtime/artifacts/{runtime_id}.json"):
+        target = source / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, target)
+    pyproject = (source / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = re.sub(r'^version = "[^"]+"', f'version = "{version}"', pyproject, count=1, flags=re.MULTILINE)
+    (source / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    wheel = source / "vendor" / "wheels" / "synthetic-unit-only.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    wheel.write_bytes(b"not-an-installable-wheel\n")
+    return source
 
 
 def _authority(source: Path, toolchain: dict[str, Any], target: Path, provenance: Mapping[str, Any]) -> None:
@@ -76,16 +91,20 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     old.pop("manifest_digest")
     old["manifest_digest"] = sha256_json(old)
     new = copy.deepcopy(old)
-    provenance = _source_provenance(ROOT)
+    v02_source = _isolated_v02_source(
+        tmp_path_factory.mktemp("synthetic-v02-source"),
+        str(old["runtime_profile_id"]),
+    )
+    provenance = _source_provenance(v02_source)
     new.update(project_root=author_source, environment_id="synthetic-new-not-installed", profile="synthetic-new-not-installed",
                environment_root=author_source + "/.illm/envs/current", python_executable=author_source + "/.illm/envs/current/Scripts/python.exe",
                project_root_digest=provenance["source_identity"]["project_root_digest"],
                bootstrap_digest=provenance["source_identity"]["bootstrap_digest"])
-    new["installed_packages"]["illm"] = __version__
+    new["installed_packages"]["illm"] = str(provenance["project_version"])
     new["lock_digest"] = sha256_json({"base_lock_digest": provenance["source_identity"]["base_lock_digest"], "runtime_lock_digest": new["runtime_lock_digest"]})
     new.pop("manifest_digest")
     new["manifest_digest"] = sha256_json(new)
-    _authority(ROOT, new, root / "new-source", provenance)
+    _authority(v02_source, new, root / "new-source", provenance)
     shutil.copytree(primary / "locks", root / "old-source/locks")
     shutil.copyfile(primary / "source-provenance.json", root / "old-source/source-provenance.json")
     _write(root / "old-source/toolchain.json", old)
@@ -93,18 +112,15 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     # Real tiny operations exercise capture/result relations, not historical
     # binary provenance. The fabricated commands below stay explicitly synthetic.
     bound = root / "new-source/toolchain.json"
-    previous = os.environ.get("ILLM_TOOLCHAIN_MANIFEST")
-    os.environ["ILLM_TOOLCHAIN_MANIFEST"] = str(bound)
-    engine = Engine(project_root=ROOT)
-    try:
-        result = engine.generate(GenerationRequest(engine.model_spec_id, 8, SamplingSpec(actual_seed=7), prompt="hello",
-                                request_id=rollback.LAST_SAFE_REQUEST, capture=root / "new-capture", telemetry="request"))
-    finally:
-        engine.close()
-        if previous is None:
-            os.environ.pop("ILLM_TOOLCHAIN_MANIFEST", None)
-        else:
-            os.environ["ILLM_TOOLCHAIN_MANIFEST"] = previous
+    with pytest.MonkeyPatch.context() as synthetic_env:
+        synthetic_env.setenv("ILLM_TOOLCHAIN_MANIFEST", str(bound))
+        synthetic_env.setattr(streaming_engine, "__version__", str(provenance["project_version"]))
+        engine = Engine(project_root=ROOT)
+        try:
+            result = engine.generate(GenerationRequest(engine.model_spec_id, 8, SamplingSpec(actual_seed=7), prompt="hello",
+                                    request_id=rollback.LAST_SAFE_REQUEST, capture=root / "new-capture", telemetry="request"))
+        finally:
+            engine.close()
     shutil.copytree(root / "new-capture", root / "quarantine/capture")
     old_api = OldAPI(project_root=ROOT)
     try:

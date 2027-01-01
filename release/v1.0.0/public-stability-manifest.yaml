@@ -1,0 +1,322 @@
+{
+  "excluded_provisional_surfaces": [
+    {
+      "reason": "deprecated_v0.2_numerical_policy_provisional_object",
+      "stability": "non_stable",
+      "surface_id": "PolicyDecoder"
+    },
+    {
+      "reason": "deprecated_v0.2_policy_capture_schema_not_expanded",
+      "stability": "non_stable",
+      "surface_id": "schema3"
+    },
+    {
+      "reason": "v0.0_pedagogical_toy_scheduler_simulation_only",
+      "stability": "non_stable",
+      "surface_id": "toy"
+    },
+    {
+      "reason": "v0.6_v0.7_provisional_r0_schedule_capture_format",
+      "stability": "non_stable",
+      "surface_id": "ScheduleCaptureBundle"
+    },
+    {
+      "reason": "v0.2_provisional_single_request_capture_format",
+      "stability": "non_stable",
+      "surface_id": "StreamingCaptureBundle"
+    },
+    {
+      "reason": "offline_web_ui_views_deferred_per_r2_lightweight_scope",
+      "stability": "non_stable",
+      "surface_id": "web"
+    },
+    {
+      "reason": "unimplemented_v1.1_optimization_branch_disabled_in_v1.0",
+      "stability": "non_stable",
+      "surface_id": "m7.fast_path"
+    }
+  ],
+  "release_tag": "v1.0.0",
+  "release_version": "1.0.0",
+  "schema_version": 1,
+  "stable_surfaces": [
+    {
+      "compatibility_policy": "additive_optional_fields_only_within_v1",
+      "conformance_tests": [
+        "tests/cpu/test_streaming_engine.py",
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "one_minor_cycle_notice_no_removal_in_v1",
+      "kind": "api",
+      "module_or_endpoint": "illm.engine.streaming.Engine.generate, illm.engine.streaming.Engine.stream",
+      "owner": "engine-core",
+      "rollback_hook": "revert_to_v0.8_eager_reference_facade",
+      "schema_version": 1,
+      "surface_id": "api.engine_facade"
+    },
+    {
+      "compatibility_policy": "strict_request_allowlist_and_stable_error_mapping",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "one_minor_cycle_notice_no_removal_in_v1",
+      "kind": "http",
+      "module_or_endpoint": "POST /v1/completions",
+      "owner": "api-server",
+      "rollback_hook": "disable_http_api_fallback_to_native_cli_completions",
+      "schema_version": 1,
+      "surface_id": "http.v1_completions"
+    },
+    {
+      "compatibility_policy": "stable_liveness_status_json",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "one_minor_cycle_notice_no_removal_in_v1",
+      "kind": "http",
+      "module_or_endpoint": "GET /health/live",
+      "owner": "api-server",
+      "rollback_hook": "pid_file_liveness_check",
+      "schema_version": 1,
+      "surface_id": "http.health_live"
+    },
+    {
+      "compatibility_policy": "stable_readiness_identity_and_503_contract",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "one_minor_cycle_notice_no_removal_in_v1",
+      "kind": "http",
+      "module_or_endpoint": "GET /health/ready",
+      "owner": "api-server",
+      "rollback_hook": "wait_ready_fail_closed_gate",
+      "schema_version": 1,
+      "surface_id": "http.health_ready"
+    },
+    {
+      "compatibility_policy": "foreground_process_exclusive_control_file",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm serve",
+      "owner": "cli-lifecycle",
+      "rollback_hook": "explicit_sigint_or_server_shutdown",
+      "schema_version": 1,
+      "surface_id": "cli.serve"
+    },
+    {
+      "compatibility_policy": "control_file_identity_verification_and_drain_contract",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm server wait-ready, illm server shutdown",
+      "owner": "cli-lifecycle",
+      "rollback_hook": "sigterm_process_drain_and_control_unlink",
+      "schema_version": 1,
+      "surface_id": "cli.server_lifecycle"
+    },
+    {
+      "compatibility_policy": "native_and_http_mode_flag_stability",
+      "conformance_tests": [
+        "tests/cpu/test_v1_http_api_and_lifecycle.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm completions",
+      "owner": "cli-api",
+      "rollback_hook": "illm_run_legacy_entrypoint",
+      "schema_version": 1,
+      "surface_id": "cli.completions"
+    },
+    {
+      "compatibility_policy": "r0_trace_r1_state_query_and_chrome_trace_export",
+      "conformance_tests": [
+        "tests/cpu/test_v08_cli_replay.py",
+        "tests/cpu/test_v08_trace_export.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm replay",
+      "owner": "observability-replay",
+      "rollback_hook": "r0_trace_fallback_on_missing_r1_fields",
+      "schema_version": 1,
+      "surface_id": "cli.replay"
+    },
+    {
+      "compatibility_policy": "fail_closed_single_gpu_and_model_preflight",
+      "conformance_tests": [
+        "tests/cpu/test_v1_doctor_and_config.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm doctor",
+      "owner": "runtime-preflight",
+      "rollback_hook": "direct_model_validate_and_verify",
+      "schema_version": 1,
+      "surface_id": "cli.doctor"
+    },
+    {
+      "compatibility_policy": "backward_compatible_dispatch_for_schema_v0_to_v3",
+      "conformance_tests": [
+        "tests/cpu/test_v1_release_and_stability.py",
+        "tests/cpu/test_release_bundle.py"
+      ],
+      "deprecation_policy": "preserve_historical_schema_verifiers",
+      "kind": "cli",
+      "module_or_endpoint": "illm release verify",
+      "owner": "release-engineering",
+      "rollback_hook": "verify_previous_release_manifest_schema",
+      "schema_version": 3,
+      "surface_id": "cli.release_verify"
+    },
+    {
+      "compatibility_policy": "v0.8_to_v1_engine_config_migration_fail_closed",
+      "conformance_tests": [
+        "tests/cpu/test_v1_doctor_and_config.py"
+      ],
+      "deprecation_policy": "major_bump_for_breaking_flag_changes",
+      "kind": "cli",
+      "module_or_endpoint": "illm config migrate",
+      "owner": "config-schema",
+      "rollback_hook": "manual_engine_config_v1_authoring",
+      "schema_version": 1,
+      "surface_id": "cli.config_migrate"
+    },
+    {
+      "compatibility_policy": "json_in_yaml_schema_v1_unknown_fields_fail_closed",
+      "conformance_tests": [
+        "tests/cpu/test_v1_doctor_and_config.py"
+      ],
+      "deprecation_policy": "new_optional_fields_require_explicit_defaults",
+      "kind": "config",
+      "module_or_endpoint": "illm.config.EngineConfigV1",
+      "owner": "config-schema",
+      "rollback_hook": "illm_config_migrate_from_v0.8",
+      "schema_version": 1,
+      "surface_id": "config.engine_config_v1"
+    },
+    {
+      "compatibility_policy": "fp32_canonical_sampler_and_philox_rng_invariance",
+      "conformance_tests": [
+        "tests/cpu/test_sampling_reference.py"
+      ],
+      "deprecation_policy": "immutable_within_v1",
+      "kind": "contract",
+      "module_or_endpoint": "illm.sampling.SamplingSpec",
+      "owner": "sampling-core",
+      "rollback_hook": "canonical_cpu_reference_sampler",
+      "schema_version": 1,
+      "surface_id": "contract.sampling_spec_v1"
+    },
+    {
+      "compatibility_policy": "engine_r1_v1_canonical_jsonl_and_checkpoints",
+      "conformance_tests": [
+        "tests/cpu/test_v08_capture_bundle.py",
+        "tests/cpu/test_v08_r1_reducer.py"
+      ],
+      "deprecation_policy": "additive_fields_only_within_major_v1",
+      "kind": "artifact",
+      "module_or_endpoint": "illm.capture.engine_r1.EngineR1CaptureBundle",
+      "owner": "observability-capture",
+      "rollback_hook": "downgrade_capture_profile_to_metrics_or_off",
+      "schema_version": 1,
+      "surface_id": "artifact.capture_bundle_v1"
+    },
+    {
+      "compatibility_policy": "pinned_qwen2_revision_and_spec_id_hashing",
+      "conformance_tests": [
+        "tests/cpu/test_contract_files.py"
+      ],
+      "deprecation_policy": "semantic_changes_generate_new_spec_id",
+      "kind": "contract",
+      "module_or_endpoint": "illm.model.spec.SupportedModelSpec",
+      "owner": "model-contracts",
+      "rollback_hook": "pinned_v0_2_model_manifest",
+      "schema_version": 1,
+      "surface_id": "contract.supported_model_spec"
+    },
+    {
+      "compatibility_policy": "empty_missing_unexpected_duplicate_tensor_invariant",
+      "conformance_tests": [
+        "tests/cpu/test_v1_doctor_and_config.py"
+      ],
+      "deprecation_policy": "immutable_within_v1",
+      "kind": "contract",
+      "module_or_endpoint": "illm.model.loader.WeightLoadManifest",
+      "owner": "model-contracts",
+      "rollback_hook": "fail_closed_model_preflight",
+      "schema_version": 1,
+      "surface_id": "contract.weight_load_manifest"
+    },
+    {
+      "compatibility_policy": "layout_id_changes_invalidate_cache_reuse",
+      "conformance_tests": [
+        "tests/cpu/test_v04_paged_allocator.py"
+      ],
+      "deprecation_policy": "immutable_within_v1",
+      "kind": "contract",
+      "module_or_endpoint": "illm.kv_cache.layout.KVLayoutSpec",
+      "owner": "kv-cache-core",
+      "rollback_hook": "contiguous_or_none_kv_fallback",
+      "schema_version": 1,
+      "surface_id": "contract.kv_layout_spec"
+    },
+    {
+      "compatibility_policy": "single_capacity_truth_frozen_before_ready",
+      "conformance_tests": [
+        "tests/cpu/test_memory_plan.py"
+      ],
+      "deprecation_policy": "immutable_within_v1",
+      "kind": "contract",
+      "module_or_endpoint": "illm.memory.plan.MemoryPlan",
+      "owner": "memory-planner",
+      "rollback_hook": "conservative_memory_budget_override",
+      "schema_version": 1,
+      "surface_id": "contract.memory_plan"
+    },
+    {
+      "compatibility_policy": "records_source_model_hardware_and_policy_digests",
+      "conformance_tests": [
+        "tests/cpu/test_v08_capture_bundle.py"
+      ],
+      "deprecation_policy": "additive_fields_only_within_major_v1",
+      "kind": "artifact",
+      "module_or_endpoint": "illm.capture.engine_r1.EngineR1CaptureBundle.manifest",
+      "owner": "observability-capture",
+      "rollback_hook": "capture_profile_off",
+      "schema_version": 1,
+      "surface_id": "artifact.run_manifest"
+    },
+    {
+      "compatibility_policy": "six_axis_honest_tiering_and_sha256_inventory",
+      "conformance_tests": [
+        "tests/cpu/test_v1_release_and_stability.py"
+      ],
+      "deprecation_policy": "preserve_historical_schemas_v0_to_v2",
+      "kind": "artifact",
+      "module_or_endpoint": "illm.v1_release.verify_v1_release_bundle",
+      "owner": "release-engineering",
+      "rollback_hook": "verify_v0.8_or_v0.2_bundle",
+      "schema_version": 3,
+      "surface_id": "artifact.release_manifest"
+    },
+    {
+      "compatibility_policy": "finalized_locked_offline_manifest_handshake",
+      "conformance_tests": [
+        "tests/cpu/test_toolchain_runner.py",
+        "tests/cpu/test_runtime_toolchain.py"
+      ],
+      "deprecation_policy": "immutable_after_finalize",
+      "kind": "artifact",
+      "module_or_endpoint": "scripts/bootstrap.py, scripts/in_env.py",
+      "owner": "toolchain-bootstrap",
+      "rollback_hook": "rebootstrap_separate_environment_root",
+      "schema_version": 0,
+      "surface_id": "artifact.toolchain_manifest"
+    }
+  ]
+}

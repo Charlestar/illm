@@ -593,13 +593,23 @@ def _generate(args: argparse.Namespace) -> int:
 def _release_verify(args: argparse.Namespace) -> int:
     if args.require_current_source:
         from illm.release import _artifact_json
+        from illm.stateful_qualification import stateful_source_identity
 
         header = _artifact_json(args.manifest)
-        if type(header.get("schema_version")) is not int or header["schema_version"] not in {1, 2}:
-            raise IllmError(ErrorCode.UNSUPPORTED_SCHEMA, "current-source CLI verification requires release schema1 or schema2")
+        schema_ver = header.get("schema_version")
+        if type(schema_ver) is not int or schema_ver not in {1, 2, 3}:
+            raise IllmError(
+                ErrorCode.UNSUPPORTED_SCHEMA,
+                "current-source CLI verification requires release schema1, schema2, or schema3",
+            )
+        expected_source = (
+            stateful_source_identity(Path.cwd())
+            if schema_ver == 3
+            else reference_source_identity(Path.cwd())
+        )
         result = verify_release_bundle(
             args.manifest,
-            expected_source_identity=reference_source_identity(Path.cwd()),
+            expected_source_identity=expected_source,
         )
     else:
         result = verify_release_bundle(args.manifest)

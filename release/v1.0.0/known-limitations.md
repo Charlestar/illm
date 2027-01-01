@@ -1,0 +1,7 @@
+# iLLM v1.0.0 Known Limitations
+
+- **Single-GPU Single-Worker Only**: Only `world_size=1`, `tp_degree=1`, `dp_degree=1`, `num_gpus=1`, `num_workers=1`, and `executor_mode="eager"` are supported; multi-GPU and compiled/CUDA-graph fast paths (`m7.fast_path`) fail closed.
+- **Pinned Real Model**: Only `Qwen/Qwen2.5-0.5B` (revision `060db6499f32faf8b98477b0a26969ef7d8b9987`, BF16/FP16 on CUDA compute capability >= 8.0) and `fixture:tiny-decoder` are qualified.
+- **OpenAI Completions Subset**: `POST /v1/completions` supports single-string `prompt`, `model`, `max_tokens`, `temperature`, `top_p`, `seed`, `stream`, `n=1`, and `deadline_s`; Chat API, logprobs, stop sequences, penalties, and `n > 1` are rejected with HTTP 400.
+- **R2 Lightweight Observability Scope**: CLI/JSON `engine_r1_v1` Capture Bundle, R0 trace playback, R1 deterministic state-digest replay, and Chrome Trace export are included; offline Web UI (`web/`, `illm ui`) and Playwright browser pipelines are deferred (`ErrorCode.UNSUPPORTED`).
+- **R3 Core Single-GPU Qualification Scope**: Multi-hour soak (`>=30 min` / `>=1,000` requests), M7 Profile Gate multi-run benchmark suite (`performance_outcome=not_applicable`), and dual-environment wheel rollback rehearsal (`clean-room-release-v1=not_run`, reason `deferred_per_r3_core_single_gpu_scope`) are deferred. Therefore `release_stage=release_candidate` and `qualification_tier=learning_complete`.

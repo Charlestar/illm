@@ -1,0 +1,98 @@
+{
+  "cases": [
+    {
+      "batch_mode": "single",
+      "case_id": "QM-TINY-CPU-FULL-CONTIGUOUS",
+      "coverage_rationale": "Baseline CPU eager oracle for single-request full prefill with contiguous KV.",
+      "device": "cpu",
+      "expected_result": "pass",
+      "kv_mode": "contiguous",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "disabled",
+      "prefill_mode": "full",
+      "prefix_index_mode": "none",
+      "runtime_dtype": "fp32"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-TINY-CPU-CHUNKED-RADIX-PREEMPT-MIXED",
+      "coverage_rationale": "Exercises continuous sync mixed prefill/decode with paged KV, chunked prefill, radix prefix cache, and recompute preemption on CPU.",
+      "device": "cpu",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "fp32"
+    },
+    {
+      "batch_mode": "single",
+      "case_id": "QM-TINY-CPU-NO-KV-SINGLE",
+      "coverage_rationale": "Recomputes full context every step as reference differential baseline for paged/contiguous KV.",
+      "device": "cpu",
+      "expected_result": "pass",
+      "kv_mode": "none",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "disabled",
+      "prefill_mode": "full",
+      "prefix_index_mode": "none",
+      "runtime_dtype": "fp32"
+    },
+    {
+      "batch_mode": "single",
+      "case_id": "QM-QWEN25-CUDA-FULL-PAGED-SINGLE",
+      "coverage_rationale": "Pinned Qwen/Qwen2.5-0.5B BF16 single-GPU paged KV baseline on RTX 3070 (SM >= 8.0).",
+      "device": "cuda:0",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "disabled",
+      "prefill_mode": "full",
+      "prefix_index_mode": "none",
+      "runtime_dtype": "bf16"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-QWEN25-CUDA-CHUNKED-RADIX-PREEMPT-MIXED",
+      "coverage_rationale": "Canonical examples/v1.0/single-gpu.yaml profile: mixed batching, chunked prefill, radix prefix cache, and recompute preemption on CUDA.",
+      "device": "cuda:0",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "bf16"
+    },
+    {
+      "batch_mode": "single",
+      "case_id": "QM-QWEN25-CUDA-FP16-FULL-CONTIGUOUS",
+      "coverage_rationale": "Verifies FP16 real-model numerical tolerance and contiguous KV layout compatibility on single GPU.",
+      "device": "cuda:0",
+      "expected_result": "pass",
+      "kv_mode": "contiguous",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "disabled",
+      "prefill_mode": "full",
+      "prefix_index_mode": "none",
+      "runtime_dtype": "fp16"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-QWEN25-CUDA-CORRUPT-CAPTURE-FAILCLOSED",
+      "coverage_rationale": "Ensures missing/corrupted R1 state deltas or mismatched digest triggers fail-closed REPLAY_DIVERGED / CAPTURE_CORRUPT.",
+      "device": "cuda:0",
+      "expected_result": "fail_closed",
+      "kv_mode": "paged",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "bf16"
+    }
+  ],
+  "frozen": true,
+  "release_version": "1.0.0",
+  "schema_version": 1
+}

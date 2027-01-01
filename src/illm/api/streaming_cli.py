@@ -137,6 +137,67 @@ def add_streaming_commands(
     ui.add_argument("--capture", type=Path, default=None)
     ui.add_argument("--offline", action="store_true")
 
+    doctor = subparsers.add_parser("doctor")
+    doctor.add_argument("--require", choices=("single-gpu",), default=None)
+    doctor.add_argument("--config", type=Path, default=None)
+    doctor.add_argument("--model", default=None)
+
+    config_cmd = subparsers.add_parser("config")
+    config_sub = config_cmd.add_subparsers(dest="config_command", required=True)
+    config_migrate = config_sub.add_parser("migrate")
+    config_migrate.add_argument("input_path", type=Path, nargs="?", default=None)
+    config_migrate.add_argument("--input", dest="input_flag", type=Path, default=None)
+    config_migrate.add_argument("--from", dest="from_version", choices=("v0.8",), required=True)
+    config_migrate.add_argument("--output", type=Path, default=None)
+
+    serve = subparsers.add_parser("serve")
+    serve.add_argument("--config", type=Path, required=True)
+    serve.add_argument("--control-file", type=Path, required=True)
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=0)
+    serve.add_argument("--capture", type=Path, default=None)
+    serve.add_argument(
+        "--capture-profile",
+        choices=("off", "metrics", "engine-r1"),
+        default=None,
+    )
+
+    server = subparsers.add_parser("server")
+    server_sub = server.add_subparsers(dest="server_command", required=True)
+    server_wait = server_sub.add_parser("wait-ready")
+    server_wait.add_argument("--control-file", type=Path, required=True)
+    server_wait.add_argument("--timeout-s", type=float, default=180.0)
+    server_shutdown = server_sub.add_parser("shutdown")
+    server_shutdown.add_argument("--control-file", type=Path, required=True)
+    server_shutdown.add_argument("--deadline-s", type=float, default=60.0)
+
+    completions = subparsers.add_parser("completions")
+    completions.add_argument("--model", default=None)
+    completions.add_argument("--config", type=Path, default=None)
+    completions.add_argument("--prompt", required=True)
+    completions.add_argument("--max-tokens", type=int, default=16)
+    completions.add_argument("--temperature", type=float, default=0.0)
+    completions.add_argument("--top-p", type=float, default=1.0)
+    completions.add_argument("--top-k", type=int, default=0)
+    completions.add_argument("--seed", type=int, default=None)
+    completions.add_argument("--stream", action="store_true")
+    completions.add_argument("--capture", type=Path, default=None)
+    completions.add_argument(
+        "--capture-profile",
+        choices=("off", "metrics", "request-r0", "engine-r1"),
+        default=None,
+    )
+    completions.add_argument("--device", default=None)
+    completions.add_argument("--kv-mode", choices=("none", "contiguous", "paged"), default=None)
+    completions.add_argument(
+        "--batching-mode",
+        choices=("single_request", "continuous_sync"),
+        default=None,
+    )
+    completions.add_argument("--base-url", default=None)
+    completions.add_argument("--control-file", type=Path, default=None)
+    completions.add_argument("--deadline-s", type=float, default=None)
+
 
 def dispatch(args: argparse.Namespace) -> int | None:
     """Dispatch a V0.2+ command, or return ``None`` for an unrelated command."""
@@ -155,6 +216,18 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _workload_run(args)
     if args.command == "ui":
         return _ui(args)
+    if args.command == "doctor":
+        return _doctor(args)
+    if args.command == "config" and args.config_command == "migrate":
+        return _config_migrate(args)
+    if args.command == "serve":
+        return _serve(args)
+    if args.command == "server" and args.server_command == "wait-ready":
+        return _server_wait_ready(args)
+    if args.command == "server" and args.server_command == "shutdown":
+        return _server_shutdown(args)
+    if args.command == "completions":
+        return _completions(args)
     return None
 
 
@@ -830,3 +903,401 @@ def _workload_run(args: argparse.Namespace) -> int:
         return 0
     finally:
         engine.close(timeout=5.0)
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    from illm.doctor import run_doctor
+
+    report = run_doctor(
+        require=args.require,
+        config_path=args.config,
+        model=args.model,
+        project_root=Path.cwd(),
+    )
+    print(canonical_json_text(report))
+    return 0
+
+
+def _config_migrate(args: argparse.Namespace) -> int:
+    from illm.config import assert_plain_c_path, migrate_v08_config, parse_json_in_yaml
+
+    if args.from_version != "v0.8":
+        raise IllmError(ErrorCode.UNSUPPORTED_SCHEMA, f"unsupported migration source {args.from_version!r}")
+    if (args.input_path is None) == (args.input_flag is None):
+        raise IllmError(
+            ErrorCode.INVALID_ARGUMENT,
+            "provide exactly one input path (positional or --input)",
+        )
+    raw_input = args.input_path if args.input_path is not None else args.input_flag
+    plain_in = assert_plain_c_path(raw_input, label="input_config", must_exist=True)
+    try:
+        raw_text = plain_in.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, f"unable to read config file: {plain_in}") from exc
+    parsed = parse_json_in_yaml(raw_text, source=str(plain_in))
+    migrated = migrate_v08_config(parsed)
+
+    if args.output is not None:
+        plain_out = assert_plain_c_path(args.output, label="output", must_exist=False)
+        if plain_out.is_dir():
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "--output cannot be a directory")
+        plain_out.parent.mkdir(parents=True, exist_ok=True)
+        plain_out = assert_plain_c_path(plain_out, label="output", must_exist=False)
+        encoded = (json.dumps(migrated, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        temp_out = plain_out.with_name(f".{plain_out.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
+        try:
+            temp_out.write_bytes(encoded)
+            os.replace(temp_out, plain_out)
+        finally:
+            temp_out.unlink(missing_ok=True)
+
+    print(canonical_json_text(migrated))
+    return 0
+
+
+def _serve(args: argparse.Namespace) -> int:
+    from illm.api.http_server import serve_http
+
+    return serve_http(
+        config_path=args.config,
+        control_file=args.control_file,
+        host=args.host,
+        port=args.port,
+        capture_path=args.capture,
+        capture_profile=args.capture_profile,
+    )
+
+
+def _server_wait_ready(args: argparse.Namespace) -> int:
+    from illm.api.service_lifecycle import wait_for_server_ready
+
+    report = wait_for_server_ready(args.control_file, timeout_s=args.timeout_s)
+    print(canonical_json_text(report))
+    return 0
+
+
+def _server_shutdown(args: argparse.Namespace) -> int:
+    from illm.api.service_lifecycle import shutdown_server
+
+    report = shutdown_server(args.control_file, deadline_s=args.deadline_s)
+    print(canonical_json_text(report))
+    return 0
+
+
+def _openai_finish(finish_reason: str | None) -> str | None:
+    if finish_reason == "EOS":
+        return "stop"
+    if finish_reason == "MAX_NEW_TOKENS":
+        return "length"
+    return finish_reason
+
+
+def _completions(args: argparse.Namespace) -> int:
+    import math
+
+    if not isinstance(args.prompt, str) or len(args.prompt) == 0:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--prompt must be a non-empty string")
+    if type(args.max_tokens) is not int or args.max_tokens < 1:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--max-tokens must be an integer >= 1")
+    if (
+        isinstance(args.temperature, bool)
+        or not isinstance(args.temperature, (int, float))
+        or not math.isfinite(args.temperature)
+        or args.temperature < 0.0
+    ):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--temperature must be a finite number >= 0.0")
+    if (
+        isinstance(args.top_p, bool)
+        or not isinstance(args.top_p, (int, float))
+        or not math.isfinite(args.top_p)
+        or not (0.0 < args.top_p <= 1.0)
+    ):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--top-p must be a finite number in (0.0, 1.0]")
+    if type(args.top_k) is not int or args.top_k < 0:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--top-k must be an integer >= 0")
+    if args.seed is not None and (type(args.seed) is not int or not (0 <= args.seed < (1 << 64))):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--seed must be an integer in [0, 2^64 - 1]")
+    if args.deadline_s is not None and (
+        isinstance(args.deadline_s, bool)
+        or not isinstance(args.deadline_s, (int, float))
+        or not math.isfinite(args.deadline_s)
+        or args.deadline_s <= 0.0
+    ):
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--deadline-s must be a finite number > 0.0")
+
+    temperature = float(args.temperature)
+    top_p = float(args.top_p)
+
+    # HTTP mode when --control-file or --base-url is supplied
+    if args.control_file is not None or args.base_url is not None:
+        if args.top_k != 0:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "--top-k is not supported in HTTP completions mode")
+        if args.capture is not None or args.capture_profile is not None:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "--capture and --capture-profile are not supported in HTTP mode")
+        if any(
+            val is not None
+            for val in (args.config, args.device, args.kv_mode, args.batching_mode)
+        ):
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "--config, --device, --kv-mode, and --batching-mode are local-only options",
+            )
+        if temperature == 0.0 and top_p != 1.0:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "temperature=0.0 requires top_p=1.0")
+
+        from illm.api.http_server import post_completions_http
+
+        http_model = args.model if args.model is not None else "illm-v1"
+        exit_code = 0
+        for obj in post_completions_http(
+            control_file=args.control_file,
+            base_url=args.base_url,
+            model=http_model,
+            prompt=args.prompt,
+            max_tokens=args.max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=args.seed,
+            stream=bool(args.stream),
+            deadline_s=args.deadline_s,
+        ):
+            print(canonical_json_text(obj), flush=True)
+            if isinstance(obj, Mapping) and "error" in obj:
+                err_obj = obj["error"]
+                code_str = err_obj.get("code") if isinstance(err_obj, Mapping) else None
+                if isinstance(code_str, str):
+                    try:
+                        exit_code = EXIT_CODE[ErrorCode(code_str)]
+                    except ValueError:
+                        exit_code = EXIT_CODE[ErrorCode.ENGINE_UNHEALTHY]
+                else:
+                    exit_code = EXIT_CODE[ErrorCode.ENGINE_UNHEALTHY]
+        return exit_code
+
+    # Local mode
+    from illm.config import assert_plain_c_path, load_engine_config
+
+    if args.capture_profile == "engine-r1" and args.capture is None:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--capture-profile engine-r1 requires --capture <dir>")
+    if args.capture is not None:
+        assert_plain_c_path(args.capture, label="capture", must_exist=False)
+
+    if temperature == 0.0:
+        if top_p != 1.0 or args.top_k != 0:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "greedy decoding (temperature=0.0) requires top_p=1.0 and top_k=0",
+            )
+        sampling = SamplingSpec(
+            mode="greedy",
+            temperature=0.0,
+            top_k=0,
+            top_p=1.0,
+            actual_seed=args.seed if args.seed is not None else secrets.randbits(64),
+        )
+    else:
+        sampling = SamplingSpec(
+            mode="sample",
+            temperature=temperature,
+            top_k=args.top_k,
+            top_p=top_p,
+            actual_seed=args.seed if args.seed is not None else secrets.randbits(64),
+        )
+
+    engine_kwargs: dict[str, Any] = {}
+    if args.config is not None:
+        cfg = load_engine_config(args.config)
+        engine_kwargs = cfg.engine_kwargs()
+        if args.model is not None:
+            engine_kwargs["model"] = (
+                "configs/models/v0_2.yaml" if args.model == "illm-v1" else args.model
+            )
+        if args.device is not None:
+            engine_kwargs["device"] = args.device
+        if args.kv_mode is not None:
+            engine_kwargs["kv_mode"] = args.kv_mode
+        if args.batching_mode is not None:
+            engine_kwargs["batching_mode"] = args.batching_mode
+    else:
+        resolved_model = (
+            "configs/models/v0_2.yaml"
+            if args.model == "illm-v1"
+            else (args.model if args.model is not None else "fixture:tiny-decoder")
+        )
+        eff_kv_mode = args.kv_mode or ("paged" if args.capture is not None else "paged")
+        eff_batching = args.batching_mode or (
+            "single_request" if eff_kv_mode == "none" else "continuous_sync"
+        )
+        engine_kwargs = {
+            "model": resolved_model,
+            "device": args.device or "cpu",
+            "kv_mode": eff_kv_mode,
+            "batching_mode": eff_batching,
+        }
+
+    eff_capture_profile = args.capture_profile
+    request_capture: Path | None = None
+    if args.capture is not None:
+        if eff_capture_profile is None:
+            eff_capture_profile = "engine-r1"
+        if eff_capture_profile == "request-r0":
+            engine_kwargs["capture_profile"] = "request-r0"
+            engine_kwargs["capture_path"] = None
+            request_capture = args.capture
+        elif eff_capture_profile in {"engine-r1", "metrics"}:
+            engine_kwargs["capture_profile"] = eff_capture_profile
+            engine_kwargs["capture_path"] = args.capture
+            request_capture = None
+        else:
+            engine_kwargs["capture_profile"] = "off"
+            engine_kwargs["capture_path"] = None
+            request_capture = None
+    elif eff_capture_profile is not None:
+        engine_kwargs["capture_profile"] = eff_capture_profile
+        if eff_capture_profile in {"off", "request-r0"}:
+            engine_kwargs["capture_path"] = None
+
+    display_model = args.model or str(engine_kwargs["model"])
+    Engine, GenerationRequest, _MetadataChunk, TokenChunk, TerminalChunk = _streaming_api()
+    engine = Engine(**engine_kwargs)
+    created_ts = int(time.time())
+    request_id = f"cmpl-{secrets.token_hex(12)}"
+    terminal: Any = None
+    stream_iter: Any = None
+    timer: threading.Timer | None = None
+    deadline_fired = threading.Event()
+    accepted_event = threading.Event()
+    try:
+        if args.deadline_s is not None:
+            def _on_deadline() -> None:
+                deadline_fired.set()
+                if accepted_event.is_set():
+                    try:
+                        engine.cancel(request_id, "cli-deadline-exceeded")
+                    except IllmError:
+                        pass
+
+            timer = threading.Timer(float(args.deadline_s), _on_deadline)
+            timer.daemon = True
+            timer.start()
+
+        request = GenerationRequest(
+            model_spec_id=engine.model_spec_id,
+            prompt=args.prompt,
+            max_new_tokens=args.max_tokens,
+            sampling=sampling,
+            request_id=request_id,
+            capture=request_capture,
+            telemetry="metrics",
+        )
+        stream_iter = iter(engine.stream(request))
+        for chunk in stream_iter:
+            if chunk.kind == "metadata":
+                accepted_event.set()
+                if deadline_fired.is_set():
+                    try:
+                        engine.cancel(request_id, "cli-deadline-exceeded")
+                    except IllmError:
+                        pass
+            elif isinstance(chunk, TokenChunk):
+                if args.stream:
+                    print(
+                        canonical_json_text({
+                            "id": request_id,
+                            "object": "text_completion",
+                            "created": created_ts,
+                            "model": display_model,
+                            "choices": [{"index": 0, "text": chunk.text_delta, "finish_reason": None}],
+                        }),
+                        flush=True,
+                    )
+            elif isinstance(chunk, TerminalChunk):
+                terminal = chunk
+                if args.stream:
+                    res = chunk.result
+                    print(
+                        canonical_json_text({
+                            "id": request_id,
+                            "object": "text_completion",
+                            "created": created_ts,
+                            "model": display_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": chunk.final_text_delta,
+                                    "finish_reason": _openai_finish(chunk.finish_reason),
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": len(res.input_token_ids),
+                                "completion_tokens": len(res.output_token_ids),
+                                "total_tokens": len(res.input_token_ids) + len(res.output_token_ids),
+                            },
+                            "illm": {
+                                "request_id": res.request_id,
+                                "outcome": chunk.outcome,
+                                "finish_reason": chunk.finish_reason,
+                                "actual_seed": res.actual_seed,
+                                "actual_seed_str": str(res.actual_seed),
+                                "sampling_spec_digest": res.sampling_spec_digest,
+                            },
+                        }),
+                        flush=True,
+                    )
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if stream_iter is not None:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
+        close_ok = engine.close(timeout=5.0)
+        if close_ok is False:
+            raise IllmError(ErrorCode.ENGINE_UNHEALTHY, "engine close reported leaked resources")
+
+    if terminal is None:
+        raise IllmError(ErrorCode.INTERNAL, "stream ended without a terminal chunk")
+
+    finalize_fn = getattr(engine, "finalize_r1_capture", None)
+    r1_manifest = finalize_fn() if callable(finalize_fn) else None
+    capture_manifest_digest = (
+        terminal.result.capture_manifest_digest
+        if terminal.result.capture_manifest_digest is not None
+        else (
+            str(r1_manifest["manifest_digest"])
+            if isinstance(r1_manifest, Mapping) and r1_manifest.get("manifest_digest") is not None
+            else None
+        )
+    )
+    if not args.stream:
+        res = terminal.result
+        print(
+            canonical_json_text({
+                "id": request_id,
+                "object": "text_completion",
+                "created": created_ts,
+                "model": display_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": res.text,
+                        "finish_reason": _openai_finish(terminal.finish_reason),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": len(res.input_token_ids),
+                    "completion_tokens": len(res.output_token_ids),
+                    "total_tokens": len(res.input_token_ids) + len(res.output_token_ids),
+                },
+                "illm": {
+                    "request_id": res.request_id,
+                    "outcome": terminal.outcome,
+                    "finish_reason": terminal.finish_reason,
+                    "actual_seed": res.actual_seed,
+                    "actual_seed_str": str(res.actual_seed),
+                    "sampling_spec_digest": res.sampling_spec_digest,
+                    "capture_manifest_digest": capture_manifest_digest,
+                },
+            })
+        )
+    return _terminal_exit_code(terminal.outcome, terminal.error_code)

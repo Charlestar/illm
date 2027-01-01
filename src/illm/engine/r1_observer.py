@@ -84,6 +84,7 @@ class EngineR1Observer:
         self._completed_states: dict[str, RequestControlStateV1] = {}
         self._pending_terminal_rts: dict[str, tuple[Any, str]] = {}
         self._non_structural_tv: dict[str, int] = {}
+        self._tv_base_offset: dict[str, int] = {}
         self._final_table_versions: dict[str, int] = {}
         self._workload_entries: dict[str, dict[str, Any]] = {}
         self._output_entries: dict[str, dict[str, Any]] = {}
@@ -267,7 +268,7 @@ class EngineR1Observer:
         if rid in paged_store._tables:
             tbl = paged_store._tables[rid]
             page_table = tuple(h.page_id for h in tbl.pages)
-            table_version = max(0, tbl.table_version - self._non_structural_tv.get(rid, 0))
+            table_version = self.effective_table_version(rid, tbl.table_version)
             shared_prefix_pages = tbl.shared_prefix_pages
         else:
             page_table = ()
@@ -812,6 +813,7 @@ class EngineR1Observer:
         plan: Any,
         *,
         activated_requests: Mapping[str, str],
+        check_live: bool = True,
     ) -> None:
         if plan.mixed_group is not None:
             group_id = plan.mixed_group.group_id
@@ -855,7 +857,7 @@ class EngineR1Observer:
                 "snapshot_version": self._engine._snapshot_version,
             },
             step_id=plan.step_id,
-            check_live=True,
+            check_live=check_live,
         )
 
     def on_pages_allocated_for_group(
@@ -910,7 +912,7 @@ class EngineR1Observer:
             check_live=True,
         )
 
-    def on_plan_rolled_back(self, step_id: int) -> None:
+    def on_plan_rolled_back(self, step_id: int, *, check_live: bool = True) -> None:
         if self._current_step_batch is not None:
             self._current_step_batch = replace(self._current_step_batch, rolled_back=True)
         self._emit_delta(
@@ -920,7 +922,7 @@ class EngineR1Observer:
                 "snapshot_version": self._engine._snapshot_version,
             },
             step_id=step_id,
-            check_live=True,
+            check_live=check_live,
         )
 
     def on_stale_plan_rollback_requeued(
@@ -1151,6 +1153,23 @@ class EngineR1Observer:
             check_live=True,
         )
 
+    def effective_table_version(self, request_id: str, raw_table_version: int) -> int:
+        return self._tv_base_offset.get(request_id, 0) + max(
+            0, raw_table_version - self._non_structural_tv.get(request_id, 0)
+        )
+
+    def on_pages_released_for_requeue(
+        self,
+        request_id: str,
+        *,
+        had_pages: bool,
+        prev_table_version: int,
+    ) -> None:
+        new_tv = prev_table_version + (1 if had_pages else 0)
+        self._final_table_versions[request_id] = new_tv
+        self._tv_base_offset[request_id] = new_tv
+        self._non_structural_tv.pop(request_id, None)
+
     def begin_terminal_release(self, rt: Any, queue_name: str) -> None:
         """Track a popped runtime until REQUEST_TERMINAL_READY commits."""
         rid = str(rt.request.request_id)
@@ -1169,6 +1188,8 @@ class EngineR1Observer:
             self._final_table_versions[rid] = prev_table_version + 1
         else:
             self._final_table_versions[rid] = prev_table_version
+        self._tv_base_offset.pop(rid, None)
+        self._non_structural_tv.pop(rid, None)
 
         paged_store = self._engine._paged_store
         assert paged_store is not None

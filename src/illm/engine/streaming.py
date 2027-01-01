@@ -2741,7 +2741,7 @@ class Engine:
                 prev_pages = prev_tbl.pages
                 had_pages = len(prev_pages) > 0
                 prev_tv = (
-                    max(0, prev_tbl.table_version - self._r1_observer._non_structural_tv.get(rid, 0))
+                    self._r1_observer.effective_table_version(rid, prev_tbl.table_version)
                     if self._r1_observer is not None
                     else 0
                 )
@@ -2753,18 +2753,25 @@ class Engine:
                 slot_id = runtime.slot_id if runtime.slot_id is not None else 0
                 runtime.slot_id = None
                 self._emit_lease_released_events(rid, lease_snapshots, telemetry=runtime.request.telemetry)
-                if emit_r1 and self._r1_observer is not None:
-                    reclaimed_handles = [
-                        self._paged_store.allocator.page_handle(h.page_id)
-                        for h in prev_pages
-                        if self._paged_store.allocator.page_state(h.page_id) == "FREE"
-                    ]
-                    self._r1_observer.on_pages_released_for_terminal(
-                        runtime,
-                        reclaimed_handles,
-                        had_pages=had_pages,
-                        prev_table_version=prev_tv,
-                    )
+                if self._r1_observer is not None:
+                    if emit_r1:
+                        reclaimed_handles = [
+                            self._paged_store.allocator.page_handle(h.page_id)
+                            for h in prev_pages
+                            if self._paged_store.allocator.page_state(h.page_id) == "FREE"
+                        ]
+                        self._r1_observer.on_pages_released_for_terminal(
+                            runtime,
+                            reclaimed_handles,
+                            had_pages=had_pages,
+                            prev_table_version=prev_tv,
+                        )
+                    else:
+                        self._r1_observer.on_pages_released_for_requeue(
+                            rid,
+                            had_pages=had_pages,
+                            prev_table_version=prev_tv,
+                        )
                 released_bytes = len(detached) * self._paged_store.layout.bytes_per_page
                 if runtime.announced_allocations:
                     for alloc_id, _seg_pages, seg_bytes in runtime.announced_allocations:
@@ -4009,6 +4016,7 @@ class Engine:
                     prefill_prev_counts: dict[str, int] = {}
                     mixed_prev_counts: dict[str, int] = {}
                     activated_requests_r1: dict[str, str] = {}
+                    decode_r1_recorded = False
                     try:
                         if plan.decode_group is not None:
                             if self._r1_observer is not None and self._paged_store is not None:
@@ -4038,14 +4046,27 @@ class Engine:
                                     "total_compute_tokens": plan.decode_group.total_compute_tokens,
                                 },
                             )
-                            if self._r1_observer is not None and decode_prepared is not None:
-                                if plan.prefill_group is None and plan.mixed_group is None:
-                                    self._r1_observer.on_batch_planned(plan, activated_requests={})
+                            if (
+                                self._r1_observer is not None
+                                and decode_prepared is not None
+                                and plan.prefill_group is None
+                                and plan.mixed_group is None
+                            ):
+                                has_new_decode = any(
+                                    int(getattr(lease, "newly_allocated_pages", 0)) > 0
+                                    for lease in decode_prepared.leases
+                                )
+                                self._r1_observer.on_batch_planned(
+                                    plan,
+                                    activated_requests={},
+                                    check_live=not has_new_decode,
+                                )
                                 self._r1_observer.on_pages_allocated_for_group(
                                     decode_prepared,
                                     decode_prev_counts,
-                                    check_live=(plan.prefill_group is None and plan.mixed_group is None),
+                                    check_live=True,
                                 )
+                                decode_r1_recorded = True
 
                         if plan.prefill_group is not None:
                             if self._paged_store is not None:
@@ -4143,7 +4164,22 @@ class Engine:
                                 rid = rt.request.request_id
                                 activated_requests_r1[rid] = rt.phase
                             if self._r1_observer is not None:
-                                self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
+                                has_new_decode = decode_prepared is not None and any(
+                                    int(getattr(lease, "newly_allocated_pages", 0)) > 0
+                                    for lease in decode_prepared.leases
+                                )
+                                self._r1_observer.on_batch_planned(
+                                    plan,
+                                    activated_requests=activated_requests_r1,
+                                    check_live=not has_new_decode,
+                                )
+                                if decode_prepared is not None:
+                                    self._r1_observer.on_pages_allocated_for_group(
+                                        decode_prepared,
+                                        decode_prev_counts,
+                                        check_live=True,
+                                    )
+                                    decode_r1_recorded = True
                             prefill_contexts = [
                                 (*self._active_batch[rid].input_ids, *self._active_batch[rid].output)
                                 if self._active_batch[rid].is_recomputing
@@ -4348,9 +4384,27 @@ class Engine:
 
                             if stale_acquire_reason is not None:
                                 if self._r1_observer is not None and activated_requests_r1:
-                                    self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
+                                    has_new_decode = decode_prepared is not None and any(
+                                        int(getattr(lease, "newly_allocated_pages", 0)) > 0
+                                        for lease in decode_prepared.leases
+                                    )
+                                    self._r1_observer.on_batch_planned(
+                                        plan,
+                                        activated_requests=activated_requests_r1,
+                                        check_live=not has_new_decode,
+                                    )
+                                    if decode_prepared is not None and not decode_r1_recorded:
+                                        self._r1_observer.on_pages_allocated_for_group(
+                                            decode_prepared,
+                                            decode_prev_counts,
+                                            check_live=True,
+                                        )
+                                        decode_r1_recorded = True
                                 if decode_prepared is not None:
-                                    self._rollback_prepared_r1(decode_prepared)
+                                    if decode_r1_recorded:
+                                        self._rollback_prepared_r1(decode_prepared)
+                                    else:
+                                        self._batched_executor.rollback_prepared(decode_prepared)
                                 if prefill_prepared is not None:
                                     self._rollback_prepared_r1(prefill_prepared)
                                 waiting_rb: list[str] = []
@@ -4397,7 +4451,10 @@ class Engine:
                                 old_step_sa = self._step_id
                                 self._snapshot_version += 1
                                 if self._r1_observer is not None:
-                                    self._r1_observer.on_plan_rolled_back(plan.step_id)
+                                    self._r1_observer.on_plan_rolled_back(
+                                        plan.step_id,
+                                        check_live=not bool(waiting_rb or recomputing_rb),
+                                    )
                                     if waiting_rb or recomputing_rb:
                                         self._r1_observer.on_stale_plan_rollback_requeued(
                                             waiting_ids=waiting_rb,
@@ -4409,7 +4466,22 @@ class Engine:
                                 continue
 
                             if self._r1_observer is not None:
-                                self._r1_observer.on_batch_planned(plan, activated_requests=activated_requests_r1)
+                                has_new_decode = decode_prepared is not None and any(
+                                    int(getattr(lease, "newly_allocated_pages", 0)) > 0
+                                    for lease in decode_prepared.leases
+                                )
+                                self._r1_observer.on_batch_planned(
+                                    plan,
+                                    activated_requests=activated_requests_r1,
+                                    check_live=not has_new_decode,
+                                )
+                                if decode_prepared is not None and not decode_r1_recorded:
+                                    self._r1_observer.on_pages_allocated_for_group(
+                                        decode_prepared,
+                                        decode_prev_counts,
+                                        check_live=True,
+                                    )
+                                    decode_r1_recorded = True
                                 mixed_prev_counts = {
                                     rid: len(self._paged_store.table_for(rid).pages)
                                     for rid in plan.mixed_group.request_ids
@@ -4522,7 +4594,10 @@ class Engine:
                     except Exception as exc:
                         err = _error(exc)
                         if decode_prepared is not None:
-                            self._rollback_prepared_r1(decode_prepared)
+                            if decode_r1_recorded:
+                                self._rollback_prepared_r1(decode_prepared)
+                            else:
+                                self._batched_executor.rollback_prepared(decode_prepared)
                         if prefill_prepared is not None:
                             self._rollback_prepared_r1(prefill_prepared)
                         if mixed_prepared is not None:
@@ -4644,50 +4719,59 @@ class Engine:
                         if plan_record is not None:
                             plan_record["rolled_back"] = True
                             plan_record["rollback_reason"] = "STALE_SNAPSHOT_OR_CANCELLED"
+                        requeue_stale = [rt for rt in newly_acquired_prefill if rt.outcome is None]
+                        terminal_stale = [rt for rt in newly_acquired_prefill if rt.outcome is not None]
                         if self._r1_observer is not None:
-                            self._r1_observer.on_plan_rolled_back(plan.step_id)
+                            self._r1_observer.on_plan_rolled_back(
+                                plan.step_id,
+                                check_live=not bool(requeue_stale),
+                            )
                         waiting_stale: list[str] = []
                         recomputing_stale: list[str] = []
-                        for rt in newly_acquired_prefill:
+                        for rt in requeue_stale:
                             rid = rt.request.request_id
                             self._active_batch.pop(rid, None)
-                            if rt.outcome is not None:
-                                if self._r1_observer is not None:
-                                    self._r1_observer.begin_terminal_release(rt, "active")
-                                self._release_batched_slot(rt)
-                                rt.kv_valid_tokens = 0
-                                rt.committed_context_tokens = 0
-                                rt.active_matched_prefix_tokens = 0
-                                rt.active_reusable_prefix_tokens = 0
-                                rt.active_forced_recompute_tokens = 0
-                                rt.active_locally_computed_tokens = 0
-                                rt.lookup_invalidation_seq += 1
-                                self._finalize_batched_runtime(rt)
+                            self._release_batched_slot(rt, emit_r1=False)
+                            rt.kv_valid_tokens = 0
+                            rt.committed_context_tokens = 0
+                            rt.active_matched_prefix_tokens = 0
+                            rt.active_reusable_prefix_tokens = 0
+                            rt.active_forced_recompute_tokens = 0
+                            rt.active_locally_computed_tokens = 0
+                            rt.lookup_invalidation_seq += 1
+                            if rid in newly_recomputing_ids:
+                                rt.phase = "PREEMPTED"
+                                rt.is_recomputing = False
+                                self._preempted[rid] = rt
+                                recomputing_stale.append(rid)
                             else:
-                                self._release_batched_slot(rt, emit_r1=False)
-                                rt.kv_valid_tokens = 0
-                                rt.committed_context_tokens = 0
-                                rt.active_matched_prefix_tokens = 0
-                                rt.active_reusable_prefix_tokens = 0
-                                rt.active_forced_recompute_tokens = 0
-                                rt.active_locally_computed_tokens = 0
-                                rt.lookup_invalidation_seq += 1
-                                if rid in newly_recomputing_ids:
-                                    rt.phase = "PREEMPTED"
-                                    rt.is_recomputing = False
-                                    self._preempted[rid] = rt
-                                    recomputing_stale.append(rid)
-                                else:
-                                    rt.phase = "WAITING"
-                                    self._waiting[rid] = rt
-                                    waiting_stale.append(rid)
-                        if newly_acquired_prefill:
+                                rt.phase = "WAITING"
+                                self._waiting[rid] = rt
+                                waiting_stale.append(rid)
+                        if requeue_stale:
                             self._waiting = dict(
                                 sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
                             )
                             self._preempted = dict(
                                 sorted(self._preempted.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
                             )
+                        if self._r1_observer is not None and (waiting_stale or recomputing_stale):
+                            self._r1_observer.on_stale_plan_rollback_requeued(
+                                waiting_ids=waiting_stale,
+                                recomputing_ids=recomputing_stale,
+                            )
+                        for rt in terminal_stale:
+                            rid = rt.request.request_id
+                            self._active_batch.pop(rid, None)
+                            if self._r1_observer is not None:
+                                self._r1_observer.begin_terminal_release(rt, "active")
+                            self._release_batched_slot(rt)
+                            rt.active_matched_prefix_tokens = 0
+                            rt.active_reusable_prefix_tokens = 0
+                            rt.active_forced_recompute_tokens = 0
+                            rt.active_locally_computed_tokens = 0
+                            rt.lookup_invalidation_seq += 1
+                            self._finalize_batched_runtime(rt)
                         self._emit_batched_event(
                             BK.SCHEDULER_PLAN_ROLLED_BACK,
                             {
@@ -4697,12 +4781,6 @@ class Engine:
                             },
                         )
                         old_step_stale = self._step_id
-                        if self._r1_observer is not None:
-                            if waiting_stale or recomputing_stale:
-                                self._r1_observer.on_stale_plan_rollback_requeued(
-                                    waiting_ids=waiting_stale,
-                                    recomputing_ids=recomputing_stale,
-                                )
                         self._step_id += 1
                         if self._r1_observer is not None:
                             self._r1_observer.on_step_committed(old_step_stale)
@@ -4835,51 +4913,60 @@ class Engine:
                 if plan_record is not None:
                     plan_record["rolled_back"] = True
                     plan_record["rollback_reason"] = "CANCELLED_BEFORE_PREFILL_LAUNCH"
+                group_acquired = [
+                    rt for rt in newly_acquired_prefill if rt.request.request_id in group.request_ids
+                ]
+                requeue_prelaunch = [rt for rt in group_acquired if rt.outcome is None]
+                terminal_prelaunch = [rt for rt in group_acquired if rt.outcome is not None]
                 if self._r1_observer is not None:
-                    self._r1_observer.on_plan_rolled_back(self._step_id)
+                    self._r1_observer.on_plan_rolled_back(
+                        self._step_id,
+                        check_live=not bool(requeue_prelaunch),
+                    )
                 waiting_prelaunch: list[str] = []
                 recomputing_prelaunch: list[str] = []
-                for rt in newly_acquired_prefill:
+                for rt in requeue_prelaunch:
                     rid = rt.request.request_id
-                    if rid in group.request_ids:
-                        self._active_batch.pop(rid, None)
-                        if rt.outcome is not None:
-                            if self._r1_observer is not None:
-                                self._r1_observer.begin_terminal_release(rt, "active")
-                            self._release_batched_slot(rt)
-                            rt.kv_valid_tokens = 0
-                            rt.committed_context_tokens = 0
-                            rt.active_matched_prefix_tokens = 0
-                            rt.active_reusable_prefix_tokens = 0
-                            rt.active_forced_recompute_tokens = 0
-                            rt.active_locally_computed_tokens = 0
-                            rt.lookup_invalidation_seq += 1
-                            self._finalize_batched_runtime(rt)
-                        else:
-                            self._release_batched_slot(rt, emit_r1=False)
-                            rt.kv_valid_tokens = 0
-                            rt.committed_context_tokens = 0
-                            rt.active_matched_prefix_tokens = 0
-                            rt.active_reusable_prefix_tokens = 0
-                            rt.active_forced_recompute_tokens = 0
-                            rt.active_locally_computed_tokens = 0
-                            rt.lookup_invalidation_seq += 1
-                            if rid in recomputing_ids:
-                                rt.phase = "PREEMPTED"
-                                rt.is_recomputing = False
-                                self._preempted[rid] = rt
-                                recomputing_prelaunch.append(rid)
-                            else:
-                                rt.phase = "WAITING"
-                                self._waiting[rid] = rt
-                                waiting_prelaunch.append(rid)
-                self._waiting = dict(sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
-                self._preempted = dict(sorted(self._preempted.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
+                    self._active_batch.pop(rid, None)
+                    self._release_batched_slot(rt, emit_r1=False)
+                    rt.kv_valid_tokens = 0
+                    rt.committed_context_tokens = 0
+                    rt.active_matched_prefix_tokens = 0
+                    rt.active_reusable_prefix_tokens = 0
+                    rt.active_forced_recompute_tokens = 0
+                    rt.active_locally_computed_tokens = 0
+                    rt.lookup_invalidation_seq += 1
+                    if rid in recomputing_ids:
+                        rt.phase = "PREEMPTED"
+                        rt.is_recomputing = False
+                        self._preempted[rid] = rt
+                        recomputing_prelaunch.append(rid)
+                    else:
+                        rt.phase = "WAITING"
+                        self._waiting[rid] = rt
+                        waiting_prelaunch.append(rid)
+                if requeue_prelaunch:
+                    self._waiting = dict(sorted(self._waiting.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0])))
+                    self._preempted = dict(
+                        sorted(self._preempted.items(), key=lambda kv: (kv[1].enqueue_seq_no, kv[0]))
+                    )
                 if self._r1_observer is not None and (waiting_prelaunch or recomputing_prelaunch):
                     self._r1_observer.on_stale_plan_rollback_requeued(
                         waiting_ids=waiting_prelaunch,
                         recomputing_ids=recomputing_prelaunch,
                     )
+                for rt in terminal_prelaunch:
+                    rid = rt.request.request_id
+                    self._active_batch.pop(rid, None)
+                    if self._r1_observer is not None:
+                        self._r1_observer.begin_terminal_release(rt, "active")
+                    self._release_batched_slot(rt)
+                    rt.active_matched_prefix_tokens = 0
+                    rt.active_reusable_prefix_tokens = 0
+                    rt.active_forced_recompute_tokens = 0
+                    rt.active_locally_computed_tokens = 0
+                    rt.lookup_invalidation_seq += 1
+                    self._finalize_batched_runtime(rt)
                 self._emit_batched_event(
                     BK.SCHEDULER_PLAN_ROLLED_BACK,
                     {

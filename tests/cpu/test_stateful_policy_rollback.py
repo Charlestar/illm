@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,6 @@ from typing import Any, Mapping, cast
 
 import pytest
 
-from illm import __version__
 from illm.canonical import canonical_json_bytes, sha256_file, sha256_json
 from illm.capture.bundle import CaptureBundle
 from illm.capture.policy_streaming import PolicyStreamingCaptureBundle
@@ -24,10 +24,11 @@ from illm.capture.reference import ReferenceCaptureBundle
 from illm.capture.streaming import StreamingCaptureBundle
 from illm.domain.errors import IllmError
 from illm.engine.contracts import GenerationRequest as OldRequest
+import illm.engine.streaming as streaming_engine
 from illm.numerical_policy import candidate_policy, legacy_policy
 import illm.policy_binding as policy_binding
 from illm.policy_capture_contract import PROTOCOL_SHA256
-from illm.reference_qualification import BASE_LOCKS, _source_provenance
+from illm.reference_qualification import BASE_LOCKS, BOOTSTRAP_FILES, PROJECT_FILES, _source_provenance
 from illm.reference_release import _state as old_bundle_state
 from illm.sampling import SamplingSpec
 import illm.stateful_policy_rollback as rollback
@@ -67,7 +68,26 @@ def _authority(source: Path, toolchain: Mapping[str, Any], target: Path,
                     locks / "runtime-lock.json")
 
 
-def _current_toolchain(primary: Path, provenance: Mapping[str, Any]) -> dict[str, Any]:
+def _isolated_v02_source(source: Path, runtime_id: str, *, version: str = "0.2.0.dev0") -> Path:
+    for name in (*PROJECT_FILES, *BOOTSTRAP_FILES, f"runtime/artifacts/{runtime_id}.json"):
+        target = source / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, target)
+    shutil.copytree(ROOT / "src" / "illm", source / "src" / "illm", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    pyproject = (source / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = re.sub(r'^version = "[^"]+"', f'version = "{version}"', pyproject, count=1, flags=re.MULTILINE)
+    (source / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    init_path = source / "src" / "illm" / "__init__.py"
+    init_text = init_path.read_text(encoding="utf-8")
+    init_text = re.sub(r'^__version__ = "[^"]+"', f'__version__ = "{version}"', init_text, count=1, flags=re.MULTILINE)
+    init_path.write_text(init_text, encoding="utf-8")
+    wheel = source / "vendor" / "wheels" / "synthetic-unit-only.whl"
+    wheel.parent.mkdir(parents=True, exist_ok=True)
+    wheel.write_bytes(b"not-an-installable-wheel\n")
+    return source
+
+
+def _current_toolchain(primary: Path, provenance: Mapping[str, Any], source_root: Path) -> dict[str, Any]:
     toolchain = cast(dict[str, Any], json.loads(
         (primary / "toolchain.json").read_text(encoding="utf-8")
     ))
@@ -75,7 +95,7 @@ def _current_toolchain(primary: Path, provenance: Mapping[str, Any]) -> dict[str
     python = Path(sys.executable).resolve()
     environment_root = python.parent.parent
     toolchain.update({
-        "project_root": str(ROOT.resolve()),
+        "project_root": str(source_root.resolve()),
         "project_root_digest": source["project_root_digest"],
         "bootstrap_digest": source["bootstrap_digest"],
         "lock_digest": sha256_json({
@@ -88,7 +108,7 @@ def _current_toolchain(primary: Path, provenance: Mapping[str, Any]) -> dict[str
         "python_executable": str(python),
         "entrypoints": {"illm": str(python.parent / ("illm.exe" if toolchain["os"] == "Windows" else "illm"))},
     })
-    toolchain["installed_packages"]["illm"] = __version__
+    toolchain["installed_packages"]["illm"] = str(provenance["project_version"])
     toolchain.pop("manifest_digest", None)
     toolchain["manifest_digest"] = sha256_json(toolchain)
     return toolchain
@@ -140,10 +160,12 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     # archived pinned runtime; do not rewrite a Windows lock as Linux evidence.
     profile = "clean-room-release-v1" if platform.system() == "Linux" else "tiny-reference-cpu-v1"
     primary = next((ROOT / "release/v0.1.0/qualification/profiles" / profile / "evidence").iterdir())
-    provenance = _source_provenance(ROOT)
-    current = _current_toolchain(primary, provenance)
+    runtime_id = str(json.loads((primary / "toolchain.json").read_text(encoding="utf-8"))["runtime_profile_id"])
+    v02_source = _isolated_v02_source(tmp_path_factory.mktemp("synthetic-v02-policy-source"), runtime_id)
+    provenance = _source_provenance(v02_source)
+    current = _current_toolchain(primary, provenance, v02_source)
     old = _old_toolchain(primary, root)
-    _authority(ROOT, current, root / "new-source", provenance)
+    _authority(v02_source, current, root / "new-source", provenance)
     shutil.copytree(primary / "locks", root / "old-source/locks")
     shutil.copyfile(primary / "source-provenance.json", root / "old-source/source-provenance.json")
     _write(root / "old-source/toolchain.json", old)
@@ -155,6 +177,8 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
         synthetic_environment.setenv("ILLM_TOOLCHAIN_MANIFEST", str(root / "new-source/toolchain.json"))
         synthetic_environment.setenv("ILLM_ENVIRONMENT_ID", current["environment_id"])
         synthetic_environment.setenv("ILLM_LOCK_DIGEST", current["lock_digest"])
+        synthetic_environment.setattr(producer, "PROJECT", v02_source)
+        synthetic_environment.setattr(streaming_engine, "__version__", str(provenance["project_version"]))
         # For a non-release host patch (e.g. Windows CI) only the synthetic
         # capture producer describes the archived patch. The verifier remains
         # strict and unpatched; this fixture cannot claim release status.
@@ -251,7 +275,7 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     old_digest = str((root / "local-only/v01/out/toolchain.sha256").resolve())
     current_digest = str((root / "current-toolchain.sha256").resolve())
     base = str(Path(sys.executable).resolve())
-    current_runner = [base, str((ROOT / "scripts/in_env.py").resolve()), "--manifest",
+    current_runner = [base, str((v02_source / "scripts/in_env.py").resolve()), "--manifest",
                       str((root / "new-source/toolchain.json").resolve()),
                       "--expected-manifest-digest-file", current_digest, "--"]
     old_runner = [base, str((root / "local-only/v01/scripts/in_env.py").resolve()), "--manifest",
@@ -263,7 +287,7 @@ def synthetic_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
                         f"refs/tags/{rollback.OLD_TAG}^{{commit}}"],
         "archive": ["git", "archive", "--format=zip", "--output",
                     str((root / "local-only/v0.1.0.zip").resolve()), rollback.OLD_COMMIT],
-        "current-transition": [*current_runner, "python", str((ROOT / "scripts/rehearse_policy_rollback.py").resolve()),
+        "current-transition": [*current_runner, "python", str((v02_source / "scripts/rehearse_policy_rollback.py").resolve()),
                                "--internal-current-transition", "--output-root", output_path,
                                "--candidate-policy", "candidate-fp32", "--candidate-kv-mode", "contiguous",
                                "--legacy-policy", "legacy-fp32", "--legacy-kv-mode", "none",
