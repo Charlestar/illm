@@ -108,7 +108,7 @@ class IncrementalDecoder:
             all_value = torch.cat((previous_value, value), dim=2) if lease.start else value
             repeated_key = all_key.repeat_interleave(groups, dim=1)
             repeated_value = all_value.repeat_interleave(groups, dim=1)
-            scores = (query @ repeated_key.transpose(-2, -1)) * (head_dim ** -0.5)
+            scores = reference._matmul(query, repeated_key.transpose(-2, -1)) * (head_dim ** -0.5)
             scores = reference._record(
                 f"{op}.attention_scores",
                 scores + causal_mask[None, None, :, :],
@@ -122,7 +122,7 @@ class IncrementalDecoder:
                 op_hook,
             )
             context = reference._record(
-                f"{op}.attention_context", probabilities @ repeated_value, layer, op_hook
+                f"{op}.attention_context", reference._matmul(probabilities, repeated_value), layer, op_hook
             )
             attention = reference._record(
                 f"{op}.attention_output",
@@ -147,14 +147,14 @@ class IncrementalDecoder:
             up = reference._record(
                 f"{op}.mlp_up", reference._linear(norm, prefix + ".mlp.up_proj"), layer, op_hook
             )
-            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = reference._record(f"{op}.mlp_silu", reference._silu(gate), layer, op_hook)
             product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = reference._record(
                 f"{op}.mlp_output", reference._linear(product, prefix + ".mlp.down_proj"), layer, op_hook
             )
             hidden = reference._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)
 
     @staticmethod
@@ -343,7 +343,7 @@ class IncrementalDecoder:
                 layer,
                 op_hook,
             )
-            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = reference._record(f"{op}.mlp_silu", reference._silu(gate), layer, op_hook)
             product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = reference._record(
                 f"{op}.mlp_output",
@@ -354,7 +354,7 @@ class IncrementalDecoder:
             hidden = reference._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
 
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)
 
     @torch.inference_mode()
@@ -488,14 +488,14 @@ class IncrementalDecoder:
             up = reference._record(
                 f"{op}.mlp_up", reference._linear(norm, prefix + ".mlp.up_proj"), layer, op_hook
             )
-            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = reference._record(f"{op}.mlp_silu", reference._silu(gate), layer, op_hook)
             product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = reference._record(
                 f"{op}.mlp_output", reference._linear(product, prefix + ".mlp.down_proj"), layer, op_hook
             )
             hidden = reference._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)
 
     @torch.inference_mode()
@@ -680,7 +680,7 @@ class IncrementalDecoder:
                 layer,
                 op_hook,
             )
-            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = reference._record(f"{op}.mlp_silu", reference._silu(gate), layer, op_hook)
             product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = reference._record(
                 f"{op}.mlp_output",
@@ -691,7 +691,7 @@ class IncrementalDecoder:
             hidden = reference._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
 
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)
 
     @torch.inference_mode()
@@ -884,7 +884,7 @@ class IncrementalDecoder:
                 layer,
                 op_hook,
             )
-            activated = reference._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = reference._record(f"{op}.mlp_silu", reference._silu(gate), layer, op_hook)
             product = reference._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = reference._record(
                 f"{op}.mlp_output",
@@ -898,5 +898,5 @@ class IncrementalDecoder:
             hidden = reference._record(f"{op}.mlp_residual", next_hidden, layer, op_hook)
 
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, reference.canonical_weight("lm_head.weight"))
+        logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)

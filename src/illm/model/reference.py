@@ -7,6 +7,7 @@ Weights are registered once per canonical storage, including tied embeddings.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, Sequence
@@ -107,9 +108,30 @@ class ReferenceDecoder(nn.Module):
         normalized = promoted * torch.rsqrt(variance + self.spec.rms_norm_eps)
         return normalized.to(original_dtype) * self.canonical_weight(name)
 
+    @staticmethod
+    def _windows_cpu_bf16(tensor: Tensor) -> bool:
+        return os.name == "nt" and tensor.device.type == "cpu" and tensor.dtype == torch.bfloat16
+
     def _linear(self, hidden: Tensor, name: str, *, bias: bool = False) -> Tensor:
-        return F.linear(hidden, self.canonical_weight(name + ".weight"),
-                        self.canonical_weight(name + ".bias") if bias else None)
+        weight = self.canonical_weight(name + ".weight")
+        bias_tensor = self.canonical_weight(name + ".bias") if bias else None
+        if self._windows_cpu_bf16(hidden):
+            return F.linear(
+                hidden.float(),
+                weight.float(),
+                bias_tensor.float() if bias_tensor is not None else None,
+            ).to(hidden.dtype)
+        return F.linear(hidden, weight, bias_tensor)
+
+    def _matmul(self, lhs: Tensor, rhs: Tensor) -> Tensor:
+        if self._windows_cpu_bf16(lhs):
+            return (lhs.float() @ rhs.float()).to(lhs.dtype)
+        return lhs @ rhs
+
+    def _silu(self, tensor: Tensor) -> Tensor:
+        if self._windows_cpu_bf16(tensor):
+            return F.silu(tensor.float()).to(tensor.dtype)
+        return F.silu(tensor)
 
     def _rope(self, query: Tensor, key: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
         # Calculate frequencies/trigonometry in FP32 even for BF16/FP16 weights.
@@ -167,25 +189,25 @@ class ReferenceDecoder(nn.Module):
             self._record(f"{op}.rope_k", k, layer, op_hook)
             repeated_k = k.repeat_interleave(groups, dim=1)
             repeated_v = v.repeat_interleave(groups, dim=1)
-            scores = (q @ repeated_k.transpose(-2, -1)) * (head_dim ** -0.5)
+            scores = self._matmul(q, repeated_k.transpose(-2, -1)) * (head_dim ** -0.5)
             # FP16 finfo.min + a negative masked score may round to -Inf.
             # This is a legal causal mask value, not a raw-logit NaN/Inf.
             # No other op, unmasked position, +Inf or NaN gets this exception.
             scores = self._record(f"{op}.attention_scores", scores + causal_mask[None, None, :, :], layer, op_hook)
             probabilities = self._record(f"{op}.attention_probabilities", F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype), layer, op_hook)
-            context = self._record(f"{op}.attention_context", probabilities @ repeated_v, layer, op_hook)
+            context = self._record(f"{op}.attention_context", self._matmul(probabilities, repeated_v), layer, op_hook)
             attention = self._record(f"{op}.attention_output", self._linear(context.transpose(1, 2).contiguous().view(1, length, -1), prefix + ".self_attn.o_proj"), layer, op_hook)
             hidden = self._record(f"{op}.attention_residual", residual + attention, layer, op_hook)
             residual = hidden
             norm = self._record(f"{op}.post_attention_norm", self._norm(hidden, prefix + ".post_attention_layernorm.weight"), layer, op_hook)
             gate = self._record(f"{op}.mlp_gate", self._linear(norm, prefix + ".mlp.gate_proj"), layer, op_hook)
             up = self._record(f"{op}.mlp_up", self._linear(norm, prefix + ".mlp.up_proj"), layer, op_hook)
-            activated = self._record(f"{op}.mlp_silu", F.silu(gate), layer, op_hook)
+            activated = self._record(f"{op}.mlp_silu", self._silu(gate), layer, op_hook)
             product = self._record(f"{op}.mlp_product", activated * up, layer, op_hook)
             mlp = self._record(f"{op}.mlp_output", self._linear(product, prefix + ".mlp.down_proj"), layer, op_hook)
             hidden = self._record(f"{op}.mlp_residual", residual + mlp, layer, op_hook)
         hidden = self._record("final_norm", self._norm(hidden, "model.norm.weight"), None, op_hook)
-        logits = F.linear(hidden, self.canonical_weight("lm_head.weight"))
+        logits = self._linear(hidden, "lm_head")
         return self._record("logits", logits, None, op_hook)
 
 

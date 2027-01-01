@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -81,6 +82,13 @@ def test_cleanroom_cleans_scratch_base_on_midrun_exceptions(
     monkeypatch.setattr(launcher, "_probe_native_fifo", lambda owned: None)
     monkeypatch.setattr(launcher, "_assert_checkout", lambda root, commit: None)
     monkeypatch.setattr(launcher, "_identity", lambda root: {"source": "gate2-probe"})
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        def portable_cleanup(owned: Path, base: Path, original: os.stat_result) -> None:
+            assert base == scratch_base and owned.parent == scratch_base
+            assert os.path.samestat(owned.lstat(), original)
+            shutil.rmtree(owned)
+
+        monkeypatch.setattr(launcher, "_cleanup", portable_cleanup)
 
     if fault_point == "clone":
         def bad_clone(root: Path, clone: Path, commit: str, identity: dict[str, str]) -> None:

@@ -128,7 +128,7 @@ def _allowed_ci_roots() -> tuple[Path, ...]:
     roots: list[Path] = []
     for env_name in ("GITHUB_WORKSPACE", "RUNNER_TEMP"):
         raw = os.environ.get(env_name)
-        if raw:
+        if raw and _DISALLOWED_DRIVE_RE.match(raw):
             try:
                 roots.append(Path(raw).resolve())
             except OSError:
