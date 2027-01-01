@@ -109,12 +109,11 @@ def test_v1_required_profiles_and_recompute_tier() -> None:
     ]) == "functionally_qualified"
 
 
-def test_checked_in_v1_release_bundle_verifies_with_current_source() -> None:
+def test_checked_in_v1_release_bundle_verifies_historical_integrity() -> None:
     manifest_path = ROOT / "release" / "v1.0.0" / "manifest.json"
     assert manifest_path.is_file()
-    expected_source = stateful_source_identity(ROOT)
 
-    verified = verify_v1_release_bundle(manifest_path, expected_source_identity=expected_source)
+    verified = verify_v1_release_bundle(manifest_path)
     assert verified["schema_version"] == 3
     assert verified["release_version"] == "1.0.0"
     assert verified["release_tag"] == "v1.0.0"
@@ -131,9 +130,9 @@ def test_checked_in_v1_release_bundle_verifies_with_current_source() -> None:
     assert by_id["clean-room-release-v1"]["result"] == "not_run"
     assert by_id["clean-room-release-v1"]["reason"] == "deferred_per_r3_core_single_gpu_scope"
 
-    # Dispatch through illm.release.verify_release_bundle and CLI
-    assert verify_release_bundle(manifest_path, expected_source_identity=expected_source) == verified
-    assert cli_main(["release", "verify", str(manifest_path), "--require-current-source"]) == 0
+    # Dispatch through illm.release.verify_release_bundle and CLI (immutable historical bundle)
+    assert verify_release_bundle(manifest_path) == verified
+    assert cli_main(["release", "verify", str(manifest_path)]) == 0
 
     # Lightweight R4 compliance: zero wheels, every file <= 1 MiB
     for entry in (ROOT / "release" / "v1.0.0").rglob("*"):
@@ -321,6 +320,7 @@ def test_build_v1_release_bundle_helper_creates_verifiable_bundle(tmp_path: Path
         out_dir / "manifest.json",
         expected_source_identity=stateful_source_identity(ROOT),
     ) == result
+    assert cli_main(["release", "verify", str(out_dir / "manifest.json"), "--require-current-source"]) == 0
 
 
 def test_v1_release_module_imports_no_tensor_libraries() -> None:

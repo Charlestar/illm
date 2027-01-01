@@ -122,7 +122,43 @@ _MULTI_GPU_OR_UNSUPPORTED_V08_FIELDS: frozenset[str] = frozenset({
 })
 
 
+def _allowed_ci_roots() -> tuple[Path, ...]:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return ()
+    roots: list[Path] = []
+    for env_name in ("GITHUB_WORKSPACE", "RUNNER_TEMP"):
+        raw = os.environ.get(env_name)
+        if raw:
+            try:
+                roots.append(Path(raw).resolve())
+            except OSError:
+                continue
+    return tuple(roots)
+
+
+def _is_allowed_ci_path(raw_text: str) -> bool:
+    posix_text = raw_text.replace("\\", "/")
+    if raw_text.startswith("\\\\?\\") or _DISALLOWED_WSL_MOUNT_RE.match(posix_text):
+        return False
+    roots = _allowed_ci_roots()
+    if not roots:
+        return False
+    try:
+        resolved = Path(raw_text).resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def _check_disallowed_drive(raw_text: str, *, label: str) -> None:
+    if _is_allowed_ci_path(raw_text):
+        return
     posix_text = raw_text.replace("\\", "/")
     if (
         _DISALLOWED_DRIVE_RE.match(raw_text)

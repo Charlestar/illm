@@ -464,6 +464,40 @@ def test_c_only_rule_rejects_d_drive_and_mnt_d(tmp_path: Path, monkeypatch: pyte
     assert runtime.isolated_environment()["ILLM_MODEL_CACHE_ROOT"] == str(valid_cache)
 
 
+def test_c_only_rule_allows_github_actions_workspace_but_still_rejects_external_d(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from illm.config import assert_plain_c_path
+    from illm.domain.errors import IllmError
+    from illm.model.loader import _assert_c_only_path
+    from illm.model.spec import ModelError
+
+    ci_workspace = Path("D:/a/illm/illm")
+    ci_cache = ci_workspace / ".illm" / "cache" / "runtime"
+
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        common.assert_c_only_path(ci_cache, label="artifact_cache")
+    with pytest.raises(ModelError, match="D: and /mnt/d"):
+        _assert_c_only_path(ci_cache, label="ILLM_MODEL_CACHE_ROOT")
+    with pytest.raises(IllmError, match="D: and /mnt/d"):
+        assert_plain_c_path(ci_cache, label="config_path")
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(ci_workspace))
+    assert common.assert_c_only_path(ci_cache, label="artifact_cache") == ci_cache.resolve()
+    assert _assert_c_only_path(ci_cache, label="ILLM_MODEL_CACHE_ROOT") == ci_cache.resolve()
+    assert assert_plain_c_path(ci_cache, label="config_path") == ci_cache.resolve()
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        common.assert_c_only_path(Path("D:/outside-cache"), label="artifact_cache")
+    with pytest.raises(IllmError, match="D: and /mnt/d"):
+        assert_plain_c_path(Path("D:/outside-cache"), label="config_path")
+    with pytest.raises(common.ToolchainFailure, match="D: and /mnt/d"):
+        common.assert_c_only_path(Path("/mnt/d/illm"), label="artifact_cache")
+
+
 def test_reuse_env_installs_thin_venv_without_mutating_base(tmp_path: Path) -> None:
     import venv
 

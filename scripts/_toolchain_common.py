@@ -211,9 +211,32 @@ def is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def _allowed_ci_roots() -> tuple[Path, ...]:
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return ()
+    roots: list[Path] = []
+    for env_name in ("GITHUB_WORKSPACE", "RUNNER_TEMP"):
+        raw = os.environ.get(env_name)
+        if raw:
+            try:
+                roots.append(Path(raw).resolve())
+            except OSError:
+                continue
+    return tuple(roots)
+
+
+def _is_allowed_ci_path(raw_text: str, resolved: Path) -> bool:
+    if raw_text.startswith("\\\\?\\") or _DISALLOWED_WSL_MOUNT_RE.match(raw_text.replace("\\", "/")):
+        return False
+    return any(is_within(resolved, root) for root in _allowed_ci_roots())
+
+
 def assert_c_only_path(path: Path, *, label: str = "path") -> Path:
     raw_text = str(path)
     raw_posix = path.as_posix()
+    resolved = path.resolve()
+    if _is_allowed_ci_path(raw_text, resolved):
+        return resolved
     if (
         _DISALLOWED_DRIVE_RE.match(raw_text)
         or _DISALLOWED_WSL_MOUNT_RE.match(raw_posix)
@@ -224,7 +247,6 @@ def assert_c_only_path(path: Path, *, label: str = "path") -> Path:
             f"{label} must remain on C: / native Linux storage (D: and /mnt/d are forbidden)",
             path=raw_text,
         )
-    resolved = path.resolve()
     resolved_text = str(resolved)
     resolved_posix = resolved.as_posix()
     if (
