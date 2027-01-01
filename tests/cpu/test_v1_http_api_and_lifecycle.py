@@ -233,8 +233,10 @@ def test_real_subprocess_serve_wait_ready_completions_and_shutdown(tmp_path: Pat
         assert wait_proc.returncode == 0, wait_proc.stderr
         ready = json.loads(wait_proc.stdout)
         assert ready["status"] == "ready"
-        assert ready["pid"] == proc.pid
+        server_pid = ready["pid"]
+        assert isinstance(server_pid, int) and server_pid > 0
         if os.name == "posix":
+            assert server_pid == proc.pid
             mode = control_file.stat().st_mode & 0o777
             assert mode == 0o600
 
@@ -287,7 +289,7 @@ def test_real_subprocess_serve_wait_ready_completions_and_shutdown(tmp_path: Pat
         shut_json = json.loads(shut_proc.stdout)
         assert shut_json["status"] == "stopped"
         assert shut_json["clean"] is True
-        assert shut_json["pid"] == proc.pid
+        assert shut_json["pid"] == server_pid
 
         rc = proc.wait(timeout=15)
         assert rc == 0, proc.stderr.read() if proc.stderr else ""

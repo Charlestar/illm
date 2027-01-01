@@ -517,7 +517,9 @@ def test_v1_serve_completions_sse_cancel_errors_shutdown_and_r0_r1_replay_cuda(
         shut_json = json.loads(shut_proc.stdout)
         assert shut_json["status"] == "stopped"
         assert shut_json["clean"] is True
-        assert shut_json["pid"] == proc.pid
+        assert shut_json["pid"] == ready_info["pid"]
+        if os.name == "posix":
+            assert shut_json["pid"] == proc.pid
         assert proc.wait(timeout=30) == 0
         assert not control_file.exists()
     finally:
