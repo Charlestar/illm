@@ -71,6 +71,9 @@ jobs:
       - name: Independently verify the historical V1.0 bundle when present
         if: ${{ hashFiles('release/v1.0.0/manifest.json') != '' }}
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python -m illm release verify release/v1.0.0/manifest.json
+      - name: Independently verify the historical V1.1 bundle when present
+        if: ${{ hashFiles('release/v1.1.0/manifest.json') != '' }}
+        run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python -m illm release verify release/v1.1.0/manifest.json
       - name: Verify V0.2 bundle when present or required by its tag
         if: ${{ github.ref == 'refs/tags/v0.2.0' || hashFiles('release/v0.2.0/manifest.json') != '' }}
         run: python scripts/in_env.py --manifest out/v0.1/toolchain.json --expected-manifest-digest-file out/v0.1/toolchain.sha256 -- python scripts/check_v02_release_snapshot.py --manifest release/v0.2.0/manifest.json --ci

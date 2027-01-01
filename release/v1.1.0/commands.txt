@@ -1,0 +1,7 @@
+# iLLM v1.1.0 Verification Commands (Profile-Gated M7b + R2 External Gap Policy)
+python -m pytest tests -p no:cacheprovider -q
+python scripts/check_quality.py
+python -m illm experiment verify release/v1.1.0/experiment-card.yaml
+python -m illm benchmark reproduce --study release/v1.1.0/study-manifest.json --suite held-out
+python -m illm benchmark reproduce --study release/v1.1.0/external-gap/study-manifest.json --engine all
+python -m illm release verify release/v1.1.0/manifest.json --require-current-source

@@ -99,6 +99,8 @@ class GenerationResult:
     numerical_policy: NumericalExecutionPolicyV1 | None = None
     execution_binding: ExecutionBindingV1 | None = None
     memory_plan_digest: str | None = None
+    execution_path: str | None = None
+    fallback_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """User-facing result may contain text/IDs; canonical capture never does."""
@@ -106,6 +108,10 @@ class GenerationResult:
         value.pop("numerical_policy")
         value.pop("execution_binding")
         value.pop("memory_plan_digest")
+        if value["execution_path"] is None:
+            value.pop("execution_path")
+        if value["fallback_reason"] is None:
+            value.pop("fallback_reason")
         for name in ("input_token_ids", "output_token_ids", "query_tokens_per_step", "kv_valid_tokens_per_step"):
             value[name] = list(value[name])
         value["committed_draw_addresses"] = [list(address) for address in self.committed_draw_addresses]
@@ -137,9 +143,18 @@ class MetadataChunk:
     reused_prefix_tokens: int | None = None
     forced_recompute_tokens: int | None = None
     locally_computed_prompt_tokens: int | None = None
+    execution_path: str | None = None
+    fallback_reason: str | None = None
     kind: str = field(default="metadata", init=False)
 
     def __post_init__(self) -> None:
+        if self.execution_path is not None and self.execution_path not in {"reference", "candidate", "fallback"}:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "MetadataChunk execution_path must be reference, candidate, fallback, or None",
+            )
+        if self.fallback_reason is not None and not isinstance(self.fallback_reason, str):
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "MetadataChunk fallback_reason must be str or None")
         if self.prefix_index_mode is not None and (
             not isinstance(self.prefix_index_mode, str) or self.prefix_index_mode not in {"none", "radix"}
         ):
@@ -174,6 +189,8 @@ class MetadataChunk:
             "reused_prefix_tokens",
             "forced_recompute_tokens",
             "locally_computed_prompt_tokens",
+            "execution_path",
+            "fallback_reason",
         ):
             if value[key] is None:
                 value.pop(key)

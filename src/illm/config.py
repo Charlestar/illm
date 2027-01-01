@@ -24,15 +24,21 @@ from illm.scheduler.preemption import SUPPORTED_PREEMPTION_MODES
 
 __all__ = [
     "ALLOWED_ENGINE_CONFIG_FIELDS",
+    "ALLOWED_OPTIMIZATION_FIELDS",
     "DEFAULT_MAX_BODY_BYTES",
     "DEFAULT_MAX_CONNECTIONS",
     "DEFAULT_MEMORY_BUDGET_BYTES",
     "ENGINE_CONFIG_SCHEMA_VERSION",
     "EngineConfigV1",
+    "IMPLEMENTED_M7_BRANCHES",
+    "M7B_CANDIDATE_MODES",
+    "OptimizationConfigV1",
+    "VALID_M7_BRANCHES",
     "assert_plain_c_path",
     "load_engine_config",
     "migrate_v08_config",
     "parse_json_in_yaml",
+    "resolve_v1_1_release_outcome",
     "validate_engine_config",
 ]
 
@@ -40,6 +46,18 @@ ENGINE_CONFIG_SCHEMA_VERSION = 1
 DEFAULT_MEMORY_BUDGET_BYTES = 6 * 1024**3
 DEFAULT_MAX_BODY_BYTES = 1048576
 DEFAULT_MAX_CONNECTIONS = 64
+
+VALID_M7_BRANCHES: frozenset[str] = frozenset({"m7a", "m7b", "m7c", "m7d"})
+IMPLEMENTED_M7_BRANCHES: frozenset[str] = frozenset({"m7b"})
+M7B_CANDIDATE_MODES: tuple[str, ...] = ("compile_only", "compiler_cudagraph", "manual_cudagraph")
+ALLOWED_OPTIMIZATION_FIELDS: frozenset[str] = frozenset({
+    "selected_branch",
+    "candidate_enabled",
+    "candidate_id",
+    "candidate_mode",
+    "branch_config",
+    "experimental_repro",
+})
 
 _DISALLOWED_DRIVE_RE = re.compile(r"^(?:\\\\\?\\)?[Dd]:(?:[/\\]|$)")
 _DISALLOWED_WSL_MOUNT_RE = re.compile(r"^/mnt/[Dd](?:/|$)")
@@ -94,7 +112,44 @@ ALLOWED_ENGINE_CONFIG_FIELDS: frozenset[str] = frozenset({
     "max_connections",
     "default_deadline_s",
     "admission_wait_s",
+    "optimization",
 })
+
+_OUT_OF_SCOPE_V11_KEYS: frozenset[str] = frozenset({
+    "world_size",
+    "tp_degree",
+    "dp_degree",
+    "pp_degree",
+    "num_gpus",
+    "num_workers",
+    "tensor_parallel",
+    "tensor_parallel_size",
+    "pipeline_parallel",
+    "pipeline_parallel_size",
+    "data_parallel",
+    "data_parallel_size",
+    "distributed",
+    "nccl",
+    "grammar",
+    "grammar_spec",
+    "dfa",
+    "response_format",
+    "json_schema",
+    "regex",
+    "guided_decoding",
+    "draft_model",
+    "speculative",
+    "speculative_spec",
+    "accept_residual",
+    "num_speculative_tokens",
+})
+
+_CROSS_BRANCH_KEYS: dict[str, frozenset[str]] = {
+    "m7a": frozenset({"input_rows", "persistent_input", "row_count", "dirty_mask"}),
+    "m7b": frozenset({"token_buckets", "compile_backend", "compile_options", "max_compile_events", "max_fallback_events", "max_error_rate", "bucket_miss_limit"}),
+    "m7c": frozenset({"overlap", "overlap_tickets", "pipeline_depth", "delayed_resolve"}),
+    "m7d": frozenset({"attention_backend", "triton_kernel", "custom_op"}),
+}
 
 _V08_WORKLOAD_WRAPPER_FIELDS: frozenset[str] = frozenset({
     "schema_version",
@@ -316,8 +371,24 @@ def _require_finite_float(value: Any, field: str, *, minimum: float, exclusive_m
 
 
 @dataclass(frozen=True, slots=True)
+class OptimizationConfigV1:
+    """Additive v1.1 optimization block bound to 0..1 Profile Gate branch."""
+
+    selected_branch: str | None = None
+    candidate_enabled: bool = False
+    candidate_id: str | None = None
+    candidate_mode: str | None = None
+    branch_config: dict[str, Any] | None = None
+    experimental_repro: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to canonical JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
 class EngineConfigV1:
-    """Frozen schema-v1 configuration for single-GPU single-worker iLLM v1.0.0."""
+    """Frozen schema-v1 configuration for single-GPU single-worker iLLM."""
 
     schema_version: int = ENGINE_CONFIG_SCHEMA_VERSION
     model: str = "configs/models/v0_2.yaml"
@@ -366,10 +437,14 @@ class EngineConfigV1:
     max_connections: int = DEFAULT_MAX_CONNECTIONS
     default_deadline_s: float | None = None
     admission_wait_s: float = 0.0
+    optimization: OptimizationConfigV1 | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to canonical JSON-compatible dictionary."""
-        return asdict(self)
+        data = asdict(self)
+        if self.optimization is None:
+            data.pop("optimization", None)
+        return data
 
     @property
     def digest(self) -> str:
@@ -378,7 +453,7 @@ class EngineConfigV1:
 
     def engine_kwargs(self) -> dict[str, Any]:
         """Return keyword arguments suitable for initializing ``illm.engine.streaming.Engine``."""
-        return {
+        kwargs: dict[str, Any] = {
             "model": self.model,
             "device": self.device,
             "kv_mode": self.kv_mode,
@@ -413,12 +488,257 @@ class EngineConfigV1:
             "capture_path": Path(self.capture_path) if self.capture_path is not None else None,
             "input_capture_mode": self.input_capture_mode,
         }
+        # M2 hook: emit executor_mode and optimization only when optimization is configured,
+        # keeping all v1.0 Engine(**cfg.engine_kwargs()) callers 100% backward compatible.
+        if self.optimization is not None:
+            kwargs["executor_mode"] = self.executor_mode
+            kwargs["optimization"] = self.optimization
+        return kwargs
 
 
-def validate_engine_config(raw: Mapping[str, Any]) -> EngineConfigV1:
+def _check_no_out_of_scope_keys(value: Any, *, path: str) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str in _OUT_OF_SCOPE_V11_KEYS:
+                raise IllmError(
+                    ErrorCode.UNSUPPORTED,
+                    f"out-of-scope v1.2/v1.3/multi-GPU key {key_str!r} is forbidden in v1.1.0 at {path}",
+                    {"field": f"{path}.{key_str}"},
+                )
+            _check_no_out_of_scope_keys(item, path=f"{path}.{key_str}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _check_no_out_of_scope_keys(item, path=f"{path}[{idx}]")
+
+
+def _validate_optimization_block(
+    raw_opt: Any,
+    *,
+    executor_mode: str,
+    release_outcome: str | None,
+) -> OptimizationConfigV1 | None:
+    if raw_opt is None:
+        return None
+    if not isinstance(raw_opt, Mapping):
+        raise IllmError(
+            ErrorCode.INVALID_ARGUMENT,
+            "optimization block must be a mapping",
+            {"field": "optimization"},
+        )
+    _check_no_out_of_scope_keys(raw_opt, path="optimization")
+    unknown_opt = sorted(set(raw_opt.keys()) - ALLOWED_OPTIMIZATION_FIELDS)
+    if unknown_opt:
+        raise IllmError(
+            ErrorCode.UNSUPPORTED_SCHEMA,
+            f"unknown optimization config fields: {unknown_opt}",
+            {"unknown_fields": unknown_opt},
+        )
+
+    raw_branch = raw_opt.get("selected_branch")
+    selected_branch: str | None
+    if raw_branch is None:
+        selected_branch = None
+    elif not isinstance(raw_branch, str):
+        raise IllmError(
+            ErrorCode.UNSUPPORTED,
+            f"optimization.selected_branch must be null or a single M7 branch string, got {raw_branch!r}",
+            {"field": "optimization.selected_branch", "value": raw_branch},
+        )
+    else:
+        if any(sep in raw_branch for sep in (",", "|", ";", "+", " ")):
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"optimization.selected_branch must select 0..1 branch only, got {raw_branch!r}",
+                {"field": "optimization.selected_branch", "value": raw_branch},
+            )
+        if raw_branch not in VALID_M7_BRANCHES:
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"unsupported optimization.selected_branch {raw_branch!r}",
+                {"field": "optimization.selected_branch", "value": raw_branch},
+            )
+        selected_branch = raw_branch
+
+    candidate_enabled = _require_bool(raw_opt.get("candidate_enabled", False), "optimization.candidate_enabled")
+    experimental_repro = _require_bool(raw_opt.get("experimental_repro", False), "optimization.experimental_repro")
+
+    raw_candidate_id = raw_opt.get("candidate_id")
+    candidate_id: str | None = None
+    if raw_candidate_id is not None:
+        candidate_id = _require_nonempty_str(raw_candidate_id, "optimization.candidate_id")
+
+    raw_candidate_mode = raw_opt.get("candidate_mode")
+    candidate_mode: str | None = None
+    if raw_candidate_mode is not None:
+        candidate_mode = _require_nonempty_str(raw_candidate_mode, "optimization.candidate_mode")
+
+    raw_branch_config = raw_opt.get("branch_config")
+    branch_config: dict[str, Any] | None = None
+    if raw_branch_config is not None:
+        if not isinstance(raw_branch_config, Mapping):
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "optimization.branch_config must be a mapping or null",
+                {"field": "optimization.branch_config"},
+            )
+        branch_config = dict(raw_branch_config)
+        _check_no_out_of_scope_keys(branch_config, path="optimization.branch_config")
+
+    if selected_branch is None:
+        if candidate_enabled or candidate_id is not None or candidate_mode is not None or branch_config is not None:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "candidate settings (candidate_enabled/candidate_id/candidate_mode/branch_config) are forbidden when selected_branch is null",
+                {"field": "optimization.selected_branch"},
+            )
+        if executor_mode != "eager":
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"executor_mode={executor_mode!r} is forbidden when selected_branch is null",
+                {"field": "executor_mode", "value": executor_mode},
+            )
+        return OptimizationConfigV1(
+            selected_branch=None,
+            candidate_enabled=False,
+            candidate_id=None,
+            candidate_mode=None,
+            branch_config=None,
+            experimental_repro=experimental_repro,
+        )
+
+    if branch_config is not None:
+        for other_branch, other_keys in _CROSS_BRANCH_KEYS.items():
+            if other_branch == selected_branch:
+                continue
+            colliding = sorted(set(branch_config.keys()) & other_keys)
+            if colliding:
+                raise IllmError(
+                    ErrorCode.UNSUPPORTED,
+                    f"cross-branch keys {colliding} for {other_branch!r} are forbidden under selected_branch={selected_branch!r}",
+                    {"field": "optimization.branch_config", "colliding_keys": colliding},
+                )
+        for branch_key in VALID_M7_BRANCHES:
+            if branch_key != selected_branch and branch_key in branch_config:
+                raise IllmError(
+                    ErrorCode.UNSUPPORTED,
+                    f"multi-branch configuration {branch_key!r} is forbidden under selected_branch={selected_branch!r}",
+                    {"field": "optimization.branch_config", "branch": branch_key},
+                )
+
+    if selected_branch not in IMPLEMENTED_M7_BRANCHES:
+        if candidate_enabled or candidate_mode is not None or executor_mode != "eager":
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"only Profile Gate selected branch 'm7b' is implemented in v1.1.0; {selected_branch!r} is not implemented",
+                {"field": "optimization.selected_branch", "value": selected_branch},
+            )
+        return OptimizationConfigV1(
+            selected_branch=selected_branch,
+            candidate_enabled=False,
+            candidate_id=candidate_id,
+            candidate_mode=None,
+            branch_config=branch_config,
+            experimental_repro=experimental_repro,
+        )
+
+    # selected_branch == "m7b"
+    if candidate_mode is not None and candidate_mode not in M7B_CANDIDATE_MODES:
+        raise IllmError(
+            ErrorCode.UNSUPPORTED,
+            f"unsupported m7b candidate_mode {candidate_mode!r}; expected one of {M7B_CANDIDATE_MODES}",
+            {"field": "optimization.candidate_mode", "value": candidate_mode},
+        )
+
+    if release_outcome == "NoCandidate" and candidate_enabled:
+        raise IllmError(
+            ErrorCode.UNSUPPORTED,
+            "NoCandidate release forbids candidate_enabled=true",
+            {"field": "optimization.candidate_enabled"},
+        )
+    if release_outcome == "No-go" and candidate_enabled and not experimental_repro:
+        raise IllmError(
+            ErrorCode.UNSUPPORTED,
+            "No-go release forbids candidate_enabled=true unless optimization.experimental_repro=true",
+            {"field": "optimization.experimental_repro"},
+        )
+
+    if candidate_enabled:
+        if candidate_id is None:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "optimization.candidate_id is required when candidate_enabled=true",
+                {"field": "optimization.candidate_id"},
+            )
+        if candidate_mode is None:
+            raise IllmError(
+                ErrorCode.INVALID_ARGUMENT,
+                "optimization.candidate_mode is required when candidate_enabled=true for m7b",
+                {"field": "optimization.candidate_mode"},
+            )
+        if executor_mode != candidate_mode:
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"executor_mode ({executor_mode!r}) must match optimization.candidate_mode ({candidate_mode!r}) when candidate_enabled=true",
+                {"executor_mode": executor_mode, "candidate_mode": candidate_mode},
+            )
+    else:
+        if executor_mode != "eager":
+            raise IllmError(
+                ErrorCode.UNSUPPORTED,
+                f"executor_mode={executor_mode!r} requires optimization.candidate_enabled=true",
+                {"field": "executor_mode", "value": executor_mode},
+            )
+
+    if branch_config is not None:
+        if "token_buckets" in branch_config:
+            buckets = branch_config["token_buckets"]
+            if (
+                not isinstance(buckets, list)
+                or not (1 <= len(buckets) <= 8)
+                or any(type(b) is not int or b < 1 for b in buckets)
+                or buckets != sorted(set(buckets))
+            ):
+                raise IllmError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "m7b branch_config.token_buckets must be 1..8 strictly increasing positive integers",
+                    {"field": "optimization.branch_config.token_buckets"},
+                )
+        if "compile_backend" in branch_config:
+            backend = branch_config["compile_backend"]
+            if backend not in {"inductor", "aot_eager"}:
+                raise IllmError(
+                    ErrorCode.UNSUPPORTED,
+                    f"unsupported m7b compile_backend {backend!r}",
+                    {"field": "optimization.branch_config.compile_backend", "value": backend},
+                )
+        if "candidate_workspace_bytes" in branch_config:
+            _require_int(branch_config["candidate_workspace_bytes"], "optimization.branch_config.candidate_workspace_bytes", minimum=0)
+
+    return OptimizationConfigV1(
+        selected_branch=selected_branch,
+        candidate_enabled=candidate_enabled,
+        candidate_id=candidate_id,
+        candidate_mode=candidate_mode,
+        branch_config=branch_config,
+        experimental_repro=experimental_repro,
+    )
+
+
+def validate_engine_config(
+    raw: Mapping[str, Any],
+    *,
+    release_outcome: str | None = None,
+) -> EngineConfigV1:
     """Validate raw mapping against EngineConfigV1 schema v1 (fail-closed)."""
     if not isinstance(raw, Mapping):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "engine config must be a mapping")
+    if release_outcome is not None and release_outcome not in {"NoCandidate", "Adopt", "No-go"}:
+        raise IllmError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"unsupported release_outcome {release_outcome!r}",
+            {"release_outcome": release_outcome},
+        )
 
     unknown = sorted(set(raw.keys()) - ALLOWED_ENGINE_CONFIG_FIELDS)
     if unknown:
@@ -448,15 +768,27 @@ def validate_engine_config(raw: Mapping[str, Any]) -> EngineConfigV1:
             if type(topo_val) is not int or topo_val != 1:
                 raise IllmError(
                     ErrorCode.UNSUPPORTED,
-                    f"v1.0.0 supports single-GPU single-worker topology only ({topo_field}={topo_val!r} != 1)",
+                    f"v1.1.0 supports single-GPU single-worker topology only ({topo_field}={topo_val!r} != 1)",
                     {"field": topo_field, "value": topo_val},
                 )
 
     executor_mode = raw.get("executor_mode", "eager")
-    if not isinstance(executor_mode, str) or executor_mode != "eager":
+    if not isinstance(executor_mode, str):
         raise IllmError(
             ErrorCode.UNSUPPORTED,
-            f"v1.0.0 supports executor_mode='eager' only, got {executor_mode!r}",
+            f"executor_mode must be a string, got {executor_mode!r}",
+            {"field": "executor_mode", "value": executor_mode},
+        )
+
+    optimization = _validate_optimization_block(
+        raw.get("optimization"),
+        executor_mode=executor_mode,
+        release_outcome=release_outcome,
+    )
+    if optimization is None and executor_mode != "eager":
+        raise IllmError(
+            ErrorCode.UNSUPPORTED,
+            f"v1.1.0 supports executor_mode='eager' only without optimization block, got {executor_mode!r}",
             {"field": "executor_mode", "value": executor_mode},
         )
 
@@ -695,7 +1027,7 @@ def validate_engine_config(raw: Mapping[str, Any]) -> EngineConfigV1:
         model=model,
         model_alias=model_alias,
         device=device,
-        executor_mode="eager",
+        executor_mode=executor_mode,
         kv_mode=kv_mode,
         batching_mode=batching_mode,
         max_context_tokens=max_context_tokens,
@@ -738,10 +1070,39 @@ def validate_engine_config(raw: Mapping[str, Any]) -> EngineConfigV1:
         max_connections=max_connections,
         default_deadline_s=default_deadline_s,
         admission_wait_s=admission_wait_s,
+        optimization=optimization,
     )
 
 
-def load_engine_config(path: Path) -> EngineConfigV1:
+def resolve_v1_1_release_outcome(project_root: Path | None = None) -> str | None:
+    """Return sealed v1.1.0 release outcome ('NoCandidate' | 'Adopt' | 'No-go') if present, else None."""
+    candidate_roots: list[Path] = []
+    if project_root is not None:
+        candidate_roots.append(assert_plain_c_path(project_root, label="project_root", must_exist=False))
+    else:
+        cwd = Path.cwd().resolve()
+        candidate_roots.append(cwd)
+        repo_root = Path(__file__).resolve().parents[2]
+        if repo_root != cwd:
+            candidate_roots.append(repo_root)
+    for root in candidate_roots:
+        release_dir = root / "release" / "v1.1.0"
+        outcome_path = release_dir / "optimization-outcome.json"
+        if outcome_path.is_file():
+            parsed = parse_json_in_yaml(outcome_path.read_text(encoding="utf-8"), source=str(outcome_path))
+            val = parsed.get("outcome")
+            if val in {"NoCandidate", "Adopt", "No-go"}:
+                return str(val)
+        manifest_path = release_dir / "manifest.json"
+        if manifest_path.is_file():
+            parsed = parse_json_in_yaml(manifest_path.read_text(encoding="utf-8"), source=str(manifest_path))
+            val = parsed.get("performance_outcome")
+            if val in {"NoCandidate", "Adopt", "No-go"}:
+                return str(val)
+    return None
+
+
+def load_engine_config(path: Path, *, release_outcome: str | None = None) -> EngineConfigV1:
     """Load and validate an EngineConfigV1 canonical JSON-in-YAML file."""
     plain = assert_plain_c_path(path, label="config_path", must_exist=True)
     try:
@@ -752,7 +1113,7 @@ def load_engine_config(path: Path) -> EngineConfigV1:
             f"unable to read engine config file: {plain}",
         ) from exc
     parsed = parse_json_in_yaml(text, source=str(plain))
-    return validate_engine_config(parsed)
+    return validate_engine_config(parsed, release_outcome=release_outcome)
 
 
 def migrate_v08_config(raw: Mapping[str, Any]) -> dict[str, Any]:

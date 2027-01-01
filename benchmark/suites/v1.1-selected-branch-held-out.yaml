@@ -1,0 +1,74 @@
+{
+  "fallback_fixture_model": "fixture:tiny-decoder",
+  "frozen": true,
+  "model": "configs/models/v0_2.yaml",
+  "requests": [
+    {
+      "cache_regime": "cold",
+      "load_tier": "low",
+      "max_tokens": 24,
+      "prompt": "Describe chunked prefill scheduling under mixed decode batches.",
+      "request_id": "heldout-01",
+      "seed": 220201,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "warm",
+      "load_tier": "low",
+      "max_tokens": 24,
+      "prompt": "Describe chunked prefill scheduling under strict memory watermarks.",
+      "request_id": "heldout-02",
+      "seed": 220202,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "cold",
+      "load_tier": "medium",
+      "max_tokens": 32,
+      "prompt": "Contrast torch.compile fusion against eager kernel launch gaps.",
+      "request_id": "heldout-03",
+      "seed": 220203,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "steady",
+      "load_tier": "medium",
+      "max_tokens": 32,
+      "prompt": "Contrast torch.compile fusion against CUDA graph static shape constraints.",
+      "request_id": "heldout-04",
+      "seed": 220204,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "cold",
+      "load_tier": "high",
+      "max_tokens": 32,
+      "prompt": "Explain why accepted-request failure rate includes server-side deadlines.",
+      "request_id": "heldout-05",
+      "seed": 220205,
+      "temperature": 0.7
+    },
+    {
+      "cache_regime": "steady",
+      "load_tier": "high",
+      "max_tokens": 48,
+      "prompt": "Explain why recompute preemption preserves exact KV equivalence.",
+      "request_id": "heldout-06",
+      "seed": 220206,
+      "temperature": 0.0
+    }
+  ],
+  "schema_version": 1,
+  "seed": 220200,
+  "selected_branch": "m7b",
+  "slo": {
+    "max_e2e_s": 10.0,
+    "max_failure_rate": 0.0,
+    "max_itl_s": 0.25,
+    "max_ttft_s": 2.0,
+    "primary_metric": "illm.benchmark.request_goodput.slo.v1"
+  },
+  "suite_digest": "52cb6af1db79d2f529530bcbf05d2b489801bb83a76c2b81a9241a7581a52217",
+  "suite_id": "v1.1-selected-branch-held-out",
+  "suite_kind": "held-out"
+}

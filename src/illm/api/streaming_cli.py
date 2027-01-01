@@ -198,6 +198,32 @@ def add_streaming_commands(
     completions.add_argument("--control-file", type=Path, default=None)
     completions.add_argument("--deadline-s", type=float, default=None)
 
+    experiment = subparsers.add_parser("experiment")
+    experiment_sub = experiment.add_subparsers(dest="experiment_command", required=True)
+    exp_verify = experiment_sub.add_parser("verify")
+    exp_verify.add_argument("card", type=Path)
+    exp_verify_skip = experiment_sub.add_parser("verify-skip")
+    exp_verify_skip.add_argument("proof", type=Path)
+
+    benchmark = subparsers.add_parser("benchmark")
+    benchmark_sub = benchmark.add_subparsers(dest="benchmark_command", required=True)
+    bench_repro = benchmark_sub.add_parser("reproduce")
+    bench_repro.add_argument("--study", type=Path, required=True)
+    bench_repro.add_argument("--suite", choices=("tuning", "held-out"), default=None)
+    bench_repro.add_argument("--engine", choices=("all", "illm"), default=None)
+    bench_repro.add_argument("--output", type=Path, default=None)
+    bench_repro.add_argument("--reference-config", type=Path, default=None)
+    bench_repro.add_argument("--candidate-config", type=Path, default=None)
+    bench_repro.add_argument("--suite-path", type=Path, default=None)
+    bench_repro.add_argument("--confirmation-runs", type=int, default=5)
+
+    compare = subparsers.add_parser("compare")
+    compare.add_argument("--reference-capture", type=Path, required=True)
+    compare.add_argument("--candidate-capture", type=Path, required=True)
+    compare.add_argument("--study", type=Path, required=True)
+    compare.add_argument("--offline", action="store_true")
+    compare.add_argument("--output", type=Path, default=None)
+
 
 def dispatch(args: argparse.Namespace) -> int | None:
     """Dispatch a V0.2+ command, or return ``None`` for an unrelated command."""
@@ -228,6 +254,14 @@ def dispatch(args: argparse.Namespace) -> int | None:
         return _server_shutdown(args)
     if args.command == "completions":
         return _completions(args)
+    if args.command == "experiment" and args.experiment_command == "verify":
+        return _experiment_verify(args)
+    if args.command == "experiment" and args.experiment_command == "verify-skip":
+        return _experiment_verify_skip(args)
+    if args.command == "benchmark" and args.benchmark_command == "reproduce":
+        return _benchmark_reproduce(args)
+    if args.command == "compare":
+        return _compare(args)
     return None
 
 
@@ -906,6 +940,7 @@ def _workload_run(args: argparse.Namespace) -> int:
 
 
 def _doctor(args: argparse.Namespace) -> int:
+    from illm.config import resolve_v1_1_release_outcome
     from illm.doctor import run_doctor
 
     report = run_doctor(
@@ -913,6 +948,7 @@ def _doctor(args: argparse.Namespace) -> int:
         config_path=args.config,
         model=args.model,
         project_root=Path.cwd(),
+        release_outcome=resolve_v1_1_release_outcome(),
     )
     print(canonical_json_text(report))
     return 0
@@ -957,6 +993,7 @@ def _config_migrate(args: argparse.Namespace) -> int:
 
 def _serve(args: argparse.Namespace) -> int:
     from illm.api.http_server import serve_http
+    from illm.config import resolve_v1_1_release_outcome
 
     return serve_http(
         config_path=args.config,
@@ -965,6 +1002,7 @@ def _serve(args: argparse.Namespace) -> int:
         port=args.port,
         capture_path=args.capture,
         capture_profile=args.capture_profile,
+        release_outcome=resolve_v1_1_release_outcome(),
     )
 
 
@@ -1301,3 +1339,88 @@ def _completions(args: argparse.Namespace) -> int:
             })
         )
     return _terminal_exit_code(terminal.outcome, terminal.error_code)
+
+
+def _write_json_atomic(output_path: Path, payload: Mapping[str, Any]) -> None:
+    from illm.config import assert_plain_c_path
+
+    plain_out = assert_plain_c_path(output_path, label="output", must_exist=False)
+    if plain_out.is_dir():
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--output cannot be a directory")
+    plain_out.parent.mkdir(parents=True, exist_ok=True)
+    plain_out = assert_plain_c_path(plain_out, label="output", must_exist=False)
+    encoded = canonical_json_bytes(dict(payload)) + b"\n"
+    temp_out = plain_out.with_name(f".{plain_out.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
+    try:
+        temp_out.write_bytes(encoded)
+        os.replace(temp_out, plain_out)
+    finally:
+        temp_out.unlink(missing_ok=True)
+
+
+def _experiment_verify(args: argparse.Namespace) -> int:
+    from illm.optimization.selection import verify_experiment_card
+
+    card = verify_experiment_card(args.card)
+    print(canonical_json_text(card.to_dict()))
+    return 0
+
+
+def _experiment_verify_skip(args: argparse.Namespace) -> int:
+    from illm.optimization.selection import verify_no_candidate_proof
+
+    proof = verify_no_candidate_proof(args.proof)
+    print(canonical_json_text(proof.to_dict()))
+    return 0
+
+
+def _benchmark_reproduce(args: argparse.Namespace) -> int:
+    from illm.benchmark.study import reproduce_external_gap, run_candidate_study
+    from illm.config import assert_plain_c_path, parse_json_in_yaml
+
+    if args.suite is not None and args.engine is not None:
+        raise IllmError(ErrorCode.INVALID_ARGUMENT, "--suite and --engine cannot be combined")
+
+    plain_study = assert_plain_c_path(args.study, label="study", must_exist=True)
+    raw = parse_json_in_yaml(plain_study.read_text(encoding="utf-8"), source=plain_study.name)
+    is_external = (
+        args.engine is not None
+        or "execution_policy" in raw
+        or "external_baseline_manifest_digest" in raw
+    )
+    if is_external:
+        result = reproduce_external_gap(
+            plain_study,
+            engine=args.engine or "all",
+            output_dir=args.output,
+            reference_config_path=args.reference_config,
+            suite_path=args.suite_path,
+        )
+    else:
+        result = run_candidate_study(
+            plain_study,
+            suite=args.suite or "held-out",
+            output_dir=args.output,
+            reference_config_path=args.reference_config,
+            candidate_config_path=args.candidate_config,
+            held_out_suite_path=args.suite_path if args.suite != "tuning" else None,
+            tuning_suite_path=args.suite_path if args.suite == "tuning" else None,
+            confirmation_runs=args.confirmation_runs,
+        )
+    print(canonical_json_text(result))
+    return 0
+
+
+def _compare(args: argparse.Namespace) -> int:
+    from illm.benchmark.study import compare_captures
+
+    result = compare_captures(
+        args.reference_capture,
+        args.candidate_capture,
+        args.study,
+        offline=bool(args.offline),
+    )
+    if args.output is not None:
+        _write_json_atomic(args.output, result)
+    print(canonical_json_text(result))
+    return 0

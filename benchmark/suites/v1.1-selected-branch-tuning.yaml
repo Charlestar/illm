@@ -1,0 +1,74 @@
+{
+  "fallback_fixture_model": "fixture:tiny-decoder",
+  "frozen": true,
+  "model": "configs/models/v0_2.yaml",
+  "requests": [
+    {
+      "cache_regime": "cold",
+      "load_tier": "low",
+      "max_tokens": 24,
+      "prompt": "Explain paged KV cache allocation in one short paragraph.",
+      "request_id": "tune-01",
+      "seed": 110101,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "warm",
+      "load_tier": "low",
+      "max_tokens": 24,
+      "prompt": "Explain paged KV cache allocation and radix prefix reuse.",
+      "request_id": "tune-02",
+      "seed": 110102,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "cold",
+      "load_tier": "medium",
+      "max_tokens": 32,
+      "prompt": "Summarize why launch overhead slows eager GPU decoding.",
+      "request_id": "tune-03",
+      "seed": 110103,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "steady",
+      "load_tier": "medium",
+      "max_tokens": 32,
+      "prompt": "Summarize why launch overhead slows eager GPU decoding when batching is mixed.",
+      "request_id": "tune-04",
+      "seed": 110104,
+      "temperature": 0.0
+    },
+    {
+      "cache_regime": "cold",
+      "load_tier": "high",
+      "max_tokens": 32,
+      "prompt": "List three invariants of deterministic Philox counter sampling.",
+      "request_id": "tune-05",
+      "seed": 110105,
+      "temperature": 0.7
+    },
+    {
+      "cache_regime": "steady",
+      "load_tier": "high",
+      "max_tokens": 48,
+      "prompt": "Describe how completion fences protect KV page reclamation.",
+      "request_id": "tune-06",
+      "seed": 110106,
+      "temperature": 0.0
+    }
+  ],
+  "schema_version": 1,
+  "seed": 110100,
+  "selected_branch": "m7b",
+  "slo": {
+    "max_e2e_s": 10.0,
+    "max_failure_rate": 0.0,
+    "max_itl_s": 0.25,
+    "max_ttft_s": 2.0,
+    "primary_metric": "illm.benchmark.request_goodput.slo.v1"
+  },
+  "suite_digest": "37e5aa04a31bed83f6b18dc1b1df560a68f63f8db58a5ba9434bad62d189cbcc",
+  "suite_id": "v1.1-selected-branch-tuning",
+  "suite_kind": "tuning"
+}

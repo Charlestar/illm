@@ -87,6 +87,16 @@ class BatchedEventKind(IntEnum):
     QUEUE_COUNTER = 3400
     CAPTURE_TRUNCATED = 3401
 
+    OPTIMIZATION_SELECTED = 3500
+    CANDIDATE_DISPATCHED = 3501
+    CANDIDATE_FALLBACK = 3502
+    CANDIDATE_ERROR = 3503
+    STUDY_RUN_STARTED = 3504
+    STUDY_RUN_FINISHED = 3505
+    OPTIMIZATION_OUTCOME = 3506
+    EXTERNAL_GAP_RUN_STARTED = 3507
+    EXTERNAL_GAP_RUN_FINISHED = 3508
+
     @property
     def wire_name(self) -> str:
         return _WIRE_NAMES[self]
@@ -136,6 +146,15 @@ _WIRE_NAMES: dict[BatchedEventKind, str] = {
     BatchedEventKind.KV_SNAPSHOT: "kv.snapshot",
     BatchedEventKind.QUEUE_COUNTER: "queue.counter",
     BatchedEventKind.CAPTURE_TRUNCATED: "capture.truncated",
+    BatchedEventKind.OPTIMIZATION_SELECTED: "optimization.selected",
+    BatchedEventKind.CANDIDATE_DISPATCHED: "optimization.candidate_dispatched",
+    BatchedEventKind.CANDIDATE_FALLBACK: "optimization.candidate_fallback",
+    BatchedEventKind.CANDIDATE_ERROR: "optimization.candidate_error",
+    BatchedEventKind.STUDY_RUN_STARTED: "study.run_started",
+    BatchedEventKind.STUDY_RUN_FINISHED: "study.run_finished",
+    BatchedEventKind.OPTIMIZATION_OUTCOME: "optimization.outcome",
+    BatchedEventKind.EXTERNAL_GAP_RUN_STARTED: "external_gap.run_started",
+    BatchedEventKind.EXTERNAL_GAP_RUN_FINISHED: "external_gap.run_finished",
 }
 
 _REPLAY_CRITICAL_KINDS = frozenset({
@@ -355,6 +374,66 @@ REQUIRED_PAYLOAD_FIELDS_V03: dict[BatchedEventKind, frozenset[str]] = {
         "critical_event_drop_count",
         "noncritical_event_drop_count",
         "bundle_bytes",
+    }),
+    BatchedEventKind.OPTIMIZATION_SELECTED: frozenset({
+        "selection_manifest_digest",
+        "selected_branch",
+        "outcome",
+        "reference_config_digest",
+    }),
+    BatchedEventKind.CANDIDATE_DISPATCHED: frozenset({
+        "step_id",
+        "branch",
+        "candidate_id",
+        "execution_path",
+        "capability_supported",
+        "conversion_cost_ns",
+    }),
+    BatchedEventKind.CANDIDATE_FALLBACK: frozenset({
+        "step_id",
+        "branch",
+        "fallback_reason",
+        "execution_path",
+    }),
+    BatchedEventKind.CANDIDATE_ERROR: frozenset({
+        "step_id",
+        "branch",
+        "error_code",
+        "reason",
+        "circuit_open",
+    }),
+    BatchedEventKind.STUDY_RUN_STARTED: frozenset({
+        "study_id",
+        "study_digest",
+        "suite",
+        "phase",
+        "run_index",
+    }),
+    BatchedEventKind.STUDY_RUN_FINISHED: frozenset({
+        "study_id",
+        "study_digest",
+        "suite",
+        "phase",
+        "run_index",
+        "status",
+    }),
+    BatchedEventKind.OPTIMIZATION_OUTCOME: frozenset({
+        "selected_branch",
+        "outcome",
+        "recommended_config_path",
+        "outcome_digest",
+    }),
+    BatchedEventKind.EXTERNAL_GAP_RUN_STARTED: frozenset({
+        "study_id",
+        "study_digest",
+        "engine",
+        "execution_policy",
+    }),
+    BatchedEventKind.EXTERNAL_GAP_RUN_FINISHED: frozenset({
+        "study_id",
+        "study_digest",
+        "engine",
+        "status",
     }),
 }
 
@@ -682,6 +761,46 @@ def _validate_payload(kind: BatchedEventKind, payload: Mapping[str, Any]) -> dic
         if "truncated_at_seq_no" in result and result["truncated_at_seq_no"] is not None:
             if type(result["truncated_at_seq_no"]) is not int or result["truncated_at_seq_no"] < 0:
                 raise IllmError(ErrorCode.CAPTURE_CORRUPT, "capture.truncated truncated_at_seq_no must be nonnegative")
+    if kind in {BatchedEventKind.OPTIMIZATION_SELECTED, BatchedEventKind.OPTIMIZATION_OUTCOME}:
+        branch = result["selected_branch"]
+        if branch is not None and branch not in {"m7a", "m7b", "m7c", "m7d"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} selected_branch is invalid")
+        if result["outcome"] not in {"NoCandidate", "Adopt", "No-go"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} outcome is invalid")
+    if kind is BatchedEventKind.CANDIDATE_DISPATCHED:
+        if type(result["step_id"]) is not int or result["step_id"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_dispatched step_id must be nonnegative")
+        if type(result["conversion_cost_ns"]) is not int or result["conversion_cost_ns"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_dispatched conversion_cost_ns must be nonnegative")
+        if type(result["capability_supported"]) is not bool:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_dispatched capability_supported must be bool")
+        if result["execution_path"] not in {"reference", "candidate", "fallback"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_dispatched execution_path is invalid")
+    if kind is BatchedEventKind.CANDIDATE_FALLBACK:
+        if type(result["step_id"]) is not int or result["step_id"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_fallback step_id must be nonnegative")
+        if not isinstance(result["fallback_reason"], str) or not result["fallback_reason"]:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_fallback fallback_reason must be nonempty")
+        if result["execution_path"] not in {"reference", "fallback"}:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_fallback execution_path is invalid")
+    if kind is BatchedEventKind.CANDIDATE_ERROR:
+        if type(result["step_id"]) is not int or result["step_id"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_error step_id must be nonnegative")
+        if type(result["circuit_open"]) is not bool:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, "optimization.candidate_error circuit_open must be bool")
+        for str_key in ("error_code", "reason"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"optimization.candidate_error {str_key} must be nonempty")
+    if kind in {BatchedEventKind.STUDY_RUN_STARTED, BatchedEventKind.STUDY_RUN_FINISHED}:
+        if type(result["run_index"]) is not int or result["run_index"] < 0:
+            raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} run_index must be nonnegative")
+        for str_key in ("study_id", "study_digest", "suite", "phase"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} {str_key} must be nonempty")
+    if kind in {BatchedEventKind.EXTERNAL_GAP_RUN_STARTED, BatchedEventKind.EXTERNAL_GAP_RUN_FINISHED}:
+        for str_key in ("study_id", "study_digest", "engine"):
+            if not isinstance(result[str_key], str) or not result[str_key]:
+                raise IllmError(ErrorCode.CAPTURE_CORRUPT, f"{kind.wire_name} {str_key} must be nonempty")
     return result
 
 

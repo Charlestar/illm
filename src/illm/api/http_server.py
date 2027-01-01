@@ -29,7 +29,13 @@ from illm.api.service_lifecycle import (
     unlink_control_file,
 )
 from illm.canonical import canonical_json_bytes
-from illm.config import EngineConfigV1, assert_plain_c_path, load_engine_config, validate_engine_config
+from illm.config import (
+    EngineConfigV1,
+    assert_plain_c_path,
+    load_engine_config,
+    resolve_v1_1_release_outcome,
+    validate_engine_config,
+)
 from illm.domain.errors import EXIT_CODE, ErrorCode, IllmError
 from illm.engine.facade import as_illm_error
 from illm.engine.streaming_contracts import (
@@ -809,6 +815,18 @@ class _IllmRequestHandler(BaseHTTPRequestHandler):
                 finish_reason = _openai_finish_reason(terminal.finish_reason)
                 prompt_tokens = len(res.input_token_ids)
                 completion_tokens = len(res.output_token_ids)
+                illm_meta: dict[str, Any] = {
+                    "request_id": res.request_id,
+                    "outcome": terminal.outcome,
+                    "finish_reason": terminal.finish_reason,
+                    "actual_seed": res.actual_seed,
+                    "actual_seed_str": str(res.actual_seed),
+                    "sampling_spec_digest": res.sampling_spec_digest,
+                }
+                if res.execution_path is not None:
+                    illm_meta["execution_path"] = res.execution_path
+                if res.fallback_reason is not None:
+                    illm_meta["fallback_reason"] = res.fallback_reason
                 body = {
                     "id": request_id,
                     "object": "text_completion",
@@ -826,14 +844,7 @@ class _IllmRequestHandler(BaseHTTPRequestHandler):
                         "completion_tokens": completion_tokens,
                         "total_tokens": prompt_tokens + completion_tokens,
                     },
-                    "illm": {
-                        "request_id": res.request_id,
-                        "outcome": terminal.outcome,
-                        "finish_reason": terminal.finish_reason,
-                        "actual_seed": res.actual_seed,
-                        "actual_seed_str": str(res.actual_seed),
-                        "sampling_spec_digest": res.sampling_spec_digest,
-                    },
+                    "illm": illm_meta,
                 }
                 try:
                     self._send_json(200, body)
@@ -951,6 +962,18 @@ class _IllmRequestHandler(BaseHTTPRequestHandler):
             res = terminal.result
             prompt_tokens = len(res.input_token_ids)
             completion_tokens = len(res.output_token_ids)
+            illm_meta: dict[str, Any] = {
+                "request_id": res.request_id,
+                "outcome": terminal.outcome,
+                "finish_reason": terminal.finish_reason,
+                "actual_seed": res.actual_seed,
+                "actual_seed_str": str(res.actual_seed),
+                "sampling_spec_digest": res.sampling_spec_digest,
+            }
+            if res.execution_path is not None:
+                illm_meta["execution_path"] = res.execution_path
+            if res.fallback_reason is not None:
+                illm_meta["fallback_reason"] = res.fallback_reason
             self._write_sse_data({
                 "id": request_id,
                 "object": "text_completion",
@@ -968,14 +991,7 @@ class _IllmRequestHandler(BaseHTTPRequestHandler):
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
-                "illm": {
-                    "request_id": res.request_id,
-                    "outcome": terminal.outcome,
-                    "finish_reason": terminal.finish_reason,
-                    "actual_seed": res.actual_seed,
-                    "actual_seed_str": str(res.actual_seed),
-                    "sampling_spec_digest": res.sampling_spec_digest,
-                },
+                "illm": illm_meta,
             })
             self._write_sse_done()
             return
@@ -1069,6 +1085,8 @@ def serve_http(
     capture_path: Path | None = None,
     capture_profile: str | None = None,
     shutdown_deadline_s: float = 60.0,
+    project_root: Path | None = None,
+    release_outcome: str | None = None,
 ) -> int:
     """Run foreground HTTP server, publish control file, and drain/audit on exit."""
     if not is_loopback_base_url(f"http://{host}:8000"):
@@ -1080,14 +1098,15 @@ def serve_http(
     if type(port) is not int or not (0 <= port <= 65535):
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "--port must be an integer in [0, 65535]")
 
-    base_cfg = load_engine_config(config_path)
+    eff_outcome = release_outcome if release_outcome is not None else resolve_v1_1_release_outcome(project_root)
+    base_cfg = load_engine_config(config_path, release_outcome=eff_outcome)
     cfg_dict = base_cfg.to_dict()
     if capture_profile is not None:
         cfg_dict["capture_profile"] = capture_profile
     if capture_path is not None:
         plain_cap = assert_plain_c_path(capture_path, label="capture_path", must_exist=False)
         cfg_dict["capture_path"] = str(plain_cap)
-    cfg = validate_engine_config(cfg_dict)
+    cfg = validate_engine_config(cfg_dict, release_outcome=eff_outcome)
     if cfg.capture_profile == "engine-r1" and cfg.capture_path is None:
         raise IllmError(
             ErrorCode.INVALID_ARGUMENT,
@@ -1104,7 +1123,11 @@ def serve_http(
 
     from illm.engine.streaming import Engine
 
-    engine = Engine(**cfg.engine_kwargs())
+    engine_kwargs = cfg.engine_kwargs()
+    if project_root is not None:
+        engine_kwargs["project_root"] = project_root
+    engine_kwargs["release_outcome"] = eff_outcome
+    engine = Engine(**engine_kwargs)
     env_digest = compute_env_digest()
     lifecycle = ServiceLifecycle(
         config_digest=cfg.digest,

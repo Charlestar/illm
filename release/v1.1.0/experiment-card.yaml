@@ -1,0 +1,52 @@
+{
+  "adopt_rule": ">= 10% median illm.benchmark.request_goodput.slo.v1 improvement + 95% bootstrap CI strictly above noise + all 6 guardrails pass",
+  "budget": {
+    "confirmation_runs": 5,
+    "max_candidate_configs": 12,
+    "max_gpu_hours": 8.0,
+    "max_pilots": 3,
+    "timebox_weeks": 3
+  },
+  "candidate_id": "m7b-compile-only-v1",
+  "card_digest": "0103e9022bb1a39622feb99740649821af696f9f748f74a505eb83d51354b7be",
+  "guardrails": [
+    "illm.correctness.request_result.v1",
+    "illm.server.ttft.request_weighted.p99.v1",
+    "illm.server.itl.token_weighted.p99.v1",
+    "illm.client.e2e.request_weighted.p99.v1",
+    "illm.gpu.memory.peak_bytes.v1",
+    "illm.request.terminal.failure_rate.accepted_request_weighted.v1"
+  ],
+  "held_out_suite": "benchmark/suites/v1.1-selected-branch-held-out.yaml",
+  "held_out_suite_digest": "52cb6af1db79d2f529530bcbf05d2b489801bb83a76c2b81a9241a7581a52217",
+  "hypothesis": "Fusing forward-step projections via torch.compile reduces launch gap (54.5%-91.7% of forward time) while SamplingSpec v1 (83.51% E2E) bounds net E2E speedup.",
+  "no_go_rule": "effect < 10% or within noise, correctness failure, or any guardrail failure; recommended config stays examples/v1.1/reference.yaml",
+  "primary_metric": "illm.benchmark.request_goodput.slo.v1",
+  "question": "Does M7b compile_only improve illm.benchmark.request_goodput.slo.v1 >= 10% on RTX 3070 without violating guardrails?",
+  "reference_config_digest": "f3949227ee21b5a44a3df5c39eeb7588b8c23ed8efeec6a6d5965b7d0342ca13",
+  "schema_version": 1,
+  "search_space": {
+    "candidate_mode": [
+      "compile_only"
+    ],
+    "compile_backend": [
+      "inductor"
+    ],
+    "token_buckets": [
+      [
+        4,
+        8,
+        16,
+        32,
+        64,
+        96,
+        128,
+        256
+      ]
+    ]
+  },
+  "selected_branch": "m7b",
+  "study_id": "v1.1-m7b-compile-only-rtx3070",
+  "tuning_suite": "benchmark/suites/v1.1-selected-branch-tuning.yaml",
+  "tuning_suite_digest": "37e5aa04a31bed83f6b18dc1b1df560a68f63f8db58a5ba9434bad62d189cbcc"
+}

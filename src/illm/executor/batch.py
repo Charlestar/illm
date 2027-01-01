@@ -11,6 +11,7 @@ from torch import Tensor
 from illm.domain.errors import EmergencyAbandon
 from illm.executor.eager import ExecutorResourceStatus
 from illm.executor.fence import CompletionFence, ImmediateFence, record_completion_fence
+from illm.executor.graph import GraphExecutor, GraphInstance
 from illm.kv_cache.contiguous import ContiguousSlotPool, KVWriteLease
 from illm.kv_cache.paged import PagedKVStore, PagedWriteLease
 from illm.model.incremental import IncrementalDecoder
@@ -23,6 +24,7 @@ from illm.model.paged_attention import (
     build_attention_plan_v2,
 )
 from illm.model.spec import ModelError
+from illm.optimization.adapter import OptimizationDecision
 
 
 GroupKind = Literal["decode", "full_prefill", "mixed"]
@@ -50,6 +52,9 @@ class PreparedGroup:
     state: GroupState = "prepared"
     host_logits: tuple[tuple[float, ...], ...] | None = None
     resolved_rows: dict[int, tuple[float, ...]] = field(default_factory=dict)
+    execution_decision: OptimizationDecision | None = None
+    graph_instance: GraphInstance | None = None
+    aborted_suffix_handles: dict[str, tuple[Any, ...]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -91,10 +96,13 @@ class BatchedEagerExecutor:
         loaded: LoadedModel,
         pool: ContiguousSlotPool | PagedKVStore,
         incremental: IncrementalDecoder,
+        *,
+        graph_executor: GraphExecutor | None = None,
     ) -> None:
         self.loaded = loaded
         self.pool = pool
         self.incremental = incremental
+        self.graph_executor = graph_executor
         self._device = loaded.reference.canonical_weight("model.embed_tokens.weight").device
         self._dtype = loaded.reference.canonical_weight("model.embed_tokens.weight").dtype
         self._active_groups: dict[str, PreparedGroup] = {}
@@ -257,6 +265,22 @@ class BatchedEagerExecutor:
                     lease.abort(fence)
             raise
 
+    def plan_mixed_dispatch(
+        self,
+        *,
+        batch_size: int,
+        total_valid_tokens: int,
+    ) -> tuple[OptimizationDecision | None, int]:
+        """Evaluate M7b capability and bucket padding BEFORE any KV/RNG side effects."""
+        if self.graph_executor is None:
+            return None, 0
+        decision, _bucket, padding_tokens = self.graph_executor.evaluate_step(
+            group_kind="mixed",
+            batch_size=batch_size,
+            token_count=total_valid_tokens,
+        )
+        return decision, padding_tokens
+
     def prepare_mixed_group(
         self,
         *,
@@ -265,6 +289,7 @@ class BatchedEagerExecutor:
         token_slices: Sequence[tuple[int, ...]],
         snapshot_version: int,
         padding_tokens: int = 0,
+        execution_decision: OptimizationDecision | None = None,
     ) -> PreparedGroup:
         self._require_healthy()
         if not isinstance(self.pool, PagedKVStore):
@@ -348,6 +373,7 @@ class BatchedEagerExecutor:
                 attention_plan=None,
                 attention_plan_v2=attention_plan_v2,
                 chunk_specs=specs,
+                execution_decision=execution_decision,
             )
             self._active_groups[group_id] = group
             return group
@@ -381,11 +407,24 @@ class BatchedEagerExecutor:
             if group.kind == "mixed":
                 if not isinstance(self.pool, PagedKVStore) or group.attention_plan_v2 is None:
                     raise ModelError("INVALID_ARGUMENT", "mixed group requires PagedKVStore and AttentionPlanV2")
-                logits = self.incremental.forward_paged_mixed(
-                    group.input_ids,
-                    group.attention_plan_v2,
-                    cast(tuple[PagedWriteLease, ...], group.leases),
-                )
+                if (
+                    self.graph_executor is not None
+                    and group.execution_decision is not None
+                    and group.execution_decision.execution_path == "candidate"
+                ):
+                    logits, graph_inst = self.graph_executor.execute_mixed(
+                        self.incremental,
+                        group.input_ids,
+                        group.attention_plan_v2,
+                        cast(tuple[PagedWriteLease, ...], group.leases),
+                    )
+                    group.graph_instance = graph_inst
+                else:
+                    logits = self.incremental.forward_paged_mixed(
+                        group.input_ids,
+                        group.attention_plan_v2,
+                        cast(tuple[PagedWriteLease, ...], group.leases),
+                    )
             elif isinstance(self.pool, PagedKVStore):
                 assert group.attention_plan is not None
                 logits = self.incremental.forward_paged_batch(
@@ -403,6 +442,8 @@ class BatchedEagerExecutor:
                 )
             base_fence = record_completion_fence(self._device)
             fence = self._wrap_fence(base_fence)
+            if group.graph_instance is not None:
+                group.graph_instance.attach_fence(fence)
             group.logits = logits
             group.fence = fence
             group.state = "launched"
@@ -440,6 +481,8 @@ class BatchedEagerExecutor:
             )
         )
         self._unhealthy = True
+        if group.graph_instance is not None:
+            group.graph_instance.invalidate("GROUP_QUARANTINED")
         self._active_groups.pop(group.group_id, None)
 
     def _prove_failed_launch_complete(
@@ -462,6 +505,13 @@ class BatchedEagerExecutor:
             for lease in group.leases:
                 if lease.state == "staged":
                     lease.abort(cleanup_fence)
+            if group.graph_instance is not None:
+                try:
+                    group.graph_instance.end_inflight(cleanup_fence)
+                    if self.graph_executor is not None:
+                        self.graph_executor.record_runtime_error(group.graph_instance, "LAUNCH_FAILED")
+                except Exception:
+                    pass
             group.state = "aborted"
             self._active_groups.pop(group.group_id, None)
         except EmergencyAbandon:
@@ -496,7 +546,41 @@ class BatchedEagerExecutor:
             self._quarantine_group(group, group.logits, group.fence, None)
             raise ModelError("EXECUTION_STATE_UNKNOWN", "batch fence completion remains unknown")
         if group.fence.succeeded is not True:
+            if group.graph_instance is not None:
+                group.graph_instance.invalidate("FENCE_FAILED")
+                group.graph_instance.end_inflight(group.fence)
             raise ModelError("EXECUTION_FAILED", "batch fence completed with failure")
+
+        if group.graph_instance is not None:
+            group.graph_instance.end_inflight(group.fence)
+
+        if group.execution_decision is not None and group.execution_decision.execution_path == "candidate":
+            if group.kind == "mixed" and group.attention_plan_v2 is not None:
+                valid_logits = group.logits[:, : group.attention_plan_v2.total_valid_query_tokens, :]
+            else:
+                valid_logits = group.logits
+            if not bool(torch.isfinite(valid_logits).all().item()):
+                for lease in group.leases:
+                    if (
+                        isinstance(lease, PagedWriteLease)
+                        and lease.state == "staged"
+                        and lease.newly_allocated_pages > 0
+                    ):
+                        pages = lease.page_table.pages
+                        group.aborted_suffix_handles[lease.page_table.request_id] = pages[
+                            len(pages) - lease.newly_allocated_pages :
+                        ]
+                for lease in group.leases:
+                    if lease.state == "staged":
+                        lease.abort(group.fence)
+                if self.graph_executor is not None:
+                    self.graph_executor.record_runtime_error(group.graph_instance, "NUMERICAL_ERROR")
+                group.state = "aborted"
+                raise ModelError(
+                    "NUMERICAL_ERROR",
+                    "candidate execution produced non-finite logits before KV commit",
+                    field="logits",
+                )
 
         # Extract each request's last valid logit row
         rows: list[tuple[float, ...]] = []
@@ -586,5 +670,7 @@ class BatchedEagerExecutor:
         if self._quarantined:
             self._unhealthy = True
             raise ModelError("EXECUTION_STATE_UNKNOWN", "cannot close batched executor with quarantined resources")
+        if self.graph_executor is not None:
+            self.graph_executor.close()
         self.pool.close()
         self._closed = True

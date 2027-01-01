@@ -911,7 +911,7 @@ def test_cli_local_completions_capture_r1_replay_config_migrate_and_doctor(tmp_p
     assert doc_proc.returncode == 0, doc_proc.stderr
     doc_json = json.loads(doc_proc.stdout)
     assert doc_json["status"] == "pass"
-    assert doc_json["illm_version"] == "1.0.0"
+    assert doc_json["illm_version"] == "1.1.0"
 
     # Bad HTTP completions flags fail closed
     bad_http = _run_cli(

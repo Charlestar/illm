@@ -1,0 +1,72 @@
+{
+  "cases": [
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-V11-TINY-CPU-EAGER-REF",
+      "coverage_rationale": "Immutable v1.1 eager reference baseline on CPU tiny-decoder.",
+      "device": "cpu",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "fp32"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-V11-TINY-CPU-M7B-COMPILE-ONLY",
+      "coverage_rationale": "M7b compile_only differential vs eager reference using aot_eager backend on CPU.",
+      "device": "cpu",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "fp32"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-V11-QWEN25-CUDA-EAGER-REF",
+      "coverage_rationale": "Immutable examples/v1.1/reference.yaml baseline on RTX 3070.",
+      "device": "cuda:0",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "bf16"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-V11-QWEN25-CUDA-M7B-COMPILE-ONLY",
+      "coverage_rationale": "M7b compile_only inductor candidate on RTX 3070 (sm_86) with <= 8 buckets.",
+      "device": "cuda:0",
+      "expected_result": "pass",
+      "kv_mode": "paged",
+      "model": "configs/models/v0_2.yaml",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "bf16"
+    },
+    {
+      "batch_mode": "mixed",
+      "case_id": "QM-V11-UNSUPPORTED-BRANCH-FAILCLOSED",
+      "coverage_rationale": "Rejects unimplemented M7a/M7c/M7d and multi-branch configurations fail-closed.",
+      "device": "cpu",
+      "expected_result": "fail_closed",
+      "kv_mode": "paged",
+      "model": "fixture:tiny-decoder",
+      "preemption_mode": "recompute",
+      "prefill_mode": "chunked",
+      "prefix_index_mode": "radix",
+      "runtime_dtype": "fp32"
+    }
+  ],
+  "frozen": true,
+  "release_version": "1.1.0",
+  "schema_version": 1
+}

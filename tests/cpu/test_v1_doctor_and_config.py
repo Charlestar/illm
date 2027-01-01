@@ -232,7 +232,7 @@ def test_doctor_cpu_default_and_config_pass() -> None:
     assert report["schema_version"] == 1
     assert report["status"] == "pass"
     assert report["require"] is None
-    assert report["illm_version"] == "1.0.0"
+    assert report["illm_version"] == "1.1.0"
     assert report["device"] == "cpu"
     assert report["evidence_kind"] == "measured"
     assert len(report["model_spec_id"]) == 64
@@ -351,7 +351,7 @@ def test_doctor_single_gpu_real_model_when_cuda_available() -> None:
     assert report["schema_version"] == 1
     assert report["status"] == "pass"
     assert report["require"] == "single-gpu"
-    assert report["illm_version"] == "1.0.0"
+    assert report["illm_version"] == "1.1.0"
     assert report["cuda_available"] is True
     assert str(report["device"]).startswith("cuda")
     assert isinstance(report["gpu_name"], str) and report["gpu_name"]

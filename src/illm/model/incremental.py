@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Protocol, Sequence
 
 import torch
 from torch import Tensor
@@ -18,6 +18,39 @@ from illm.model.paged_attention import (
 )
 from illm.model.reference import OpHook, OpRecord, ReferenceDecoder, _validate_execution_mode
 from illm.model.spec import ModelError
+
+
+class PagedMixedSubgraphProtocol(Protocol):
+    """Pure-tensor compiled subgraph contract executed by M7b compile_only."""
+
+    def embed_fn(self, input_ids: Tensor, valid_mask_3d: Tensor, embed_weight: Tensor) -> Tensor: ...
+
+    def qkv_rope_fn(
+        self,
+        hidden: Tensor,
+        positions: Tensor,
+        norm_w: Tensor,
+        q_w: Tensor,
+        q_b: Tensor,
+        k_w: Tensor,
+        k_b: Tensor,
+        v_w: Tensor,
+        v_b: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]: ...
+
+    def post_attn_mlp_fn(
+        self,
+        hidden: Tensor,
+        context: Tensor,
+        valid_mask_3d: Tensor,
+        o_w: Tensor,
+        post_norm_w: Tensor,
+        gate_w: Tensor,
+        up_w: Tensor,
+        down_w: Tensor,
+    ) -> Tensor: ...
+
+    def lm_head_fn(self, hidden: Tensor, final_norm_w: Tensor, lm_head_w: Tensor) -> Tensor: ...
 
 
 class IncrementalDecoder:
@@ -900,3 +933,187 @@ class IncrementalDecoder:
         hidden = reference._record("final_norm", reference._norm(hidden, "model.norm.weight"), None, op_hook)
         logits = reference._linear(hidden, "lm_head")
         return reference._record("logits", logits, None, op_hook)
+
+    def prepare_paged_mixed_inputs(
+        self,
+        input_ids: Tensor,
+        plan: AttentionPlanV2,
+        leases: Sequence[PagedWriteLease],
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Validate KV handles/inputs outside Dynamo and materialize padded tensor inputs."""
+        if not isinstance(self.layout, PagedKVLayoutSpec):
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires PagedKVLayoutSpec")
+        if not isinstance(plan, AttentionPlanV2):
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires AttentionPlanV2")
+        if plan.backend != "mixed_reference_v1":
+            raise ModelError("UNSUPPORTED", f"unsupported AttentionPlanV2 backend: {plan.backend}")
+
+        reference = self.reference
+        spec = reference.spec
+        embedding = reference.canonical_weight("model.embed_tokens.weight")
+        _validate_execution_mode(embedding.device.type)
+        if not leases:
+            raise ModelError("INVALID_ARGUMENT", "forward_paged_mixed requires at least one PagedWriteLease")
+        store = leases[0]._store
+        if any(lease._store is not store for lease in leases):
+            raise ModelError("INVALID_ARGUMENT", "all leases in forward_paged_mixed must share one PagedKVStore")
+        plan.validate_against(store, leases)
+
+        if input_ids.dtype != torch.int64 or input_ids.ndim != 2 or tuple(input_ids.shape) != (1, plan.padded_query_tokens):
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input_ids must be int64 [1, padded_query_tokens]")
+        if input_ids.device != embedding.device:
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input_ids and model must be on the same device")
+        if max(plan.sequence_lengths) > spec.max_position_embeddings:
+            raise ModelError("RESOURCE_EXHAUSTED", "mixed paged positions exceed model max_position_embeddings")
+
+        valid_tokens = plan.total_valid_query_tokens
+        padded_tokens = plan.padded_query_tokens
+        valid_ids = input_ids[:, :valid_tokens]
+        if bool(((valid_ids < 0) | (valid_ids >= spec.vocab_size)).any().item()):
+            raise ModelError("INVALID_ARGUMENT", "mixed paged input token is outside vocabulary")
+
+        if padded_tokens > valid_tokens:
+            safe_input_ids = input_ids.clone()
+            safe_input_ids[:, valid_tokens:] = 0
+        else:
+            safe_input_ids = input_ids
+
+        pos_list = list(plan.positions)
+        if padded_tokens > valid_tokens:
+            pos_list.extend([0] * (padded_tokens - valid_tokens))
+        positions = torch.tensor([pos_list], dtype=torch.int64, device=embedding.device)
+
+        mask_flags = [True] * valid_tokens + [False] * (padded_tokens - valid_tokens)
+        valid_mask_3d = torch.tensor(mask_flags, dtype=torch.bool, device=embedding.device).view(1, padded_tokens, 1)
+        return safe_input_ids, positions, valid_mask_3d, embedding
+
+    def compute_paged_mixed_attention_layer(
+        self,
+        *,
+        layer: int,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        plan: AttentionPlanV2,
+        leases: Sequence[PagedWriteLease],
+        padded_tokens: int,
+    ) -> Tensor:
+        """Run KV gather, handle validation, lease staging, and per-row GQA attention outside Dynamo."""
+        spec = self.reference.spec
+        head_dim = spec.head_dim
+        store = leases[0]._store
+        context_buf = torch.zeros(
+            (1, spec.num_attention_heads, padded_tokens, head_dim),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        for row in range(plan.num_rows):
+            q_start = plan.query_indptr[row]
+            q_end = plan.query_indptr[row + 1]
+            q_len = plan.query_lengths[row]
+            ctx_before = plan.context_lengths[row]
+            seq_after = plan.sequence_lengths[row]
+
+            row_q = query[:, :, q_start:q_end, :]
+            row_k = key[:, :, q_start:q_end, :]
+            row_v = value[:, :, q_start:q_end, :]
+
+            if ctx_before > 0:
+                prev_k, prev_v = gather_paged_kv(
+                    store,
+                    plan.block_tables[row],
+                    layer,
+                    ctx_before,
+                    plan.page_size_tokens,
+                    expected_request_id=plan.request_ids[row],
+                )
+                all_k = torch.cat((prev_k, row_k), dim=2)
+                all_v = torch.cat((prev_v, row_v), dim=2)
+            else:
+                all_k = row_k
+                all_v = row_v
+
+            leases[row].stage_layer(layer, row_k, row_v)
+
+            if q_len > 1:
+                q_pos = torch.arange(ctx_before, seq_after, device=query.device, dtype=torch.int64)
+                k_pos = torch.arange(seq_after, device=query.device, dtype=torch.int64)
+                blocked = k_pos.unsqueeze(0) > q_pos.unsqueeze(1)
+                causal_mask = torch.zeros((q_len, seq_after), device=query.device, dtype=query.dtype)
+                causal_mask.masked_fill_(blocked, torch.finfo(query.dtype).min)
+                row_mask: Tensor | None = causal_mask[None, None, :, :]
+            else:
+                row_mask = None
+
+            scores = compute_paged_gqa_scores(
+                row_q,
+                all_k,
+                row_mask,
+                head_dim,
+                spec.num_attention_heads,
+                spec.num_kv_heads,
+            )
+            _probs, row_ctx = compute_paged_gqa_context(
+                scores,
+                all_v,
+                row_q.dtype,
+                spec.num_attention_heads,
+                spec.num_kv_heads,
+            )
+            context_buf[:, :, q_start:q_end, :].copy_(row_ctx)
+        return context_buf
+
+    @torch.inference_mode()
+    def forward_paged_mixed_compiled(
+        self,
+        input_ids: Tensor,
+        plan: AttentionPlanV2,
+        leases: Sequence[PagedWriteLease],
+        subgraph: PagedMixedSubgraphProtocol,
+    ) -> Tensor:
+        """Execute mixed/ragged step using Dynamo-clean compiled subgraphs with KV ops outside Dynamo."""
+        safe_input_ids, positions, valid_mask_3d, embedding = self.prepare_paged_mixed_inputs(
+            input_ids, plan, leases
+        )
+        reference = self.reference
+        spec = reference.spec
+        padded_tokens = plan.padded_query_tokens
+
+        hidden = subgraph.embed_fn(safe_input_ids, valid_mask_3d, embedding)
+        for layer in range(spec.num_layers):
+            prefix = f"model.layers.{layer}"
+            query, key, value = subgraph.qkv_rope_fn(
+                hidden,
+                positions,
+                reference.canonical_weight(prefix + ".input_layernorm.weight"),
+                reference.canonical_weight(prefix + ".self_attn.q_proj.weight"),
+                reference.canonical_weight(prefix + ".self_attn.q_proj.bias"),
+                reference.canonical_weight(prefix + ".self_attn.k_proj.weight"),
+                reference.canonical_weight(prefix + ".self_attn.k_proj.bias"),
+                reference.canonical_weight(prefix + ".self_attn.v_proj.weight"),
+                reference.canonical_weight(prefix + ".self_attn.v_proj.bias"),
+            )
+            context_buf = self.compute_paged_mixed_attention_layer(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                plan=plan,
+                leases=leases,
+                padded_tokens=padded_tokens,
+            )
+            hidden = subgraph.post_attn_mlp_fn(
+                hidden,
+                context_buf,
+                valid_mask_3d,
+                reference.canonical_weight(prefix + ".self_attn.o_proj.weight"),
+                reference.canonical_weight(prefix + ".post_attention_layernorm.weight"),
+                reference.canonical_weight(prefix + ".mlp.gate_proj.weight"),
+                reference.canonical_weight(prefix + ".mlp.up_proj.weight"),
+                reference.canonical_weight(prefix + ".mlp.down_proj.weight"),
+            )
+        return subgraph.lm_head_fn(
+            hidden,
+            reference.canonical_weight("model.norm.weight"),
+            reference.canonical_weight("lm_head.weight"),
+        )

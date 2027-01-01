@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Condition, Event, Lock, RLock, Thread
 from time import perf_counter_ns
-from typing import Any, Generator, Sequence
+from typing import Any, Generator, Sequence, cast
 
 from illm import __version__
 from illm.canonical import canonical_json_bytes, sha256_json
@@ -28,6 +28,13 @@ from illm.capture.engine_r1 import CaptureQuotaConfig
 from illm.capture.schedule import ScheduleCaptureSession, build_schedule_inspection_report
 from illm.capture.streaming import StreamingCaptureSession
 from illm.capture.policy_streaming import PolicyStreamingCaptureSession
+from illm.config import (
+    IMPLEMENTED_M7_BRANCHES,
+    M7B_CANDIDATE_MODES,
+    OptimizationConfigV1,
+    VALID_M7_BRANCHES,
+    resolve_v1_1_release_outcome,
+)
 from illm.domain.batched_events import BatchedEvent, BatchedEventKind as BK
 from illm.domain.errors import EmergencyAbandon, ErrorCode, IllmError, TERMINAL_OUTCOMES
 from illm.domain.events import DomainEvent, EventKind
@@ -47,10 +54,11 @@ from illm.engine.streaming_contracts import (
 from illm.executor import EagerExecutor, ExecutionTicket
 from illm.executor.batch import BatchedEagerExecutor, PreparedGroup
 from illm.executor.fence import CompletionFence, ImmediateFence
+from illm.executor.graph import GraphExecutor
 from illm.kv_cache import KVLayoutSpec, PagedKVLayoutSpec
 from illm.kv_cache.contiguous import ContiguousSlotPool, KVWriteLease
 from illm.kv_cache.paged import PagedKVStore, PagedWriteLease, PageHandleV1
-from illm.memory import MemoryPlan, build_memory_plan
+from illm.memory import MemoryPlan, build_candidate_memory_plan, build_memory_plan
 from illm.memory.policy import PolicyMemoryPlan, build_policy_memory_plan
 from illm.metrics import RequestObservation, build_streaming_metrics
 from illm.model.incremental import IncrementalDecoder
@@ -59,6 +67,11 @@ from illm.model.paged_attention import SUPPORTED_ATTENTION_BACKENDS
 from illm.model.spec import ModelError
 from illm.numerical_policy import NumericalExecutionPolicyV1, NumericalPolicyError
 from illm.observability.bus import EventBus, EventSink
+from illm.optimization.adapter import (
+    OptimizationAdapter,
+    OptimizationDecision,
+    ReferenceOnlyAdapter,
+)
 from illm.prefix_cache import (
     CachePoolIdentityV1,
     EvictionIntentV1,
@@ -132,6 +145,10 @@ class _RequestRuntime:
     allocation_announced: bool = False
     result: GenerationResult | None = None
     gate_released: bool = False
+    candidate_steps: int = 0
+    fallback_steps: int = 0
+    reference_steps: int = 0
+    last_fallback_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -216,6 +233,10 @@ class _BatchedRequestRuntime:
     channel_error: BaseException | None = None
     consumer_closed: bool = False
     done_event: Event = field(default_factory=Event)
+    candidate_steps: int = 0
+    fallback_steps: int = 0
+    reference_steps: int = 0
+    last_fallback_reason: str | None = None
 
     def __post_init__(self) -> None:
         self.queue_cond = Condition(self.queue_lock)
@@ -296,7 +317,93 @@ class Engine:
                  capture_path: Path | None = None,
                  checkpoint_interval_steps: int = 100,
                  input_capture_mode: str = "metadata_only",
-                 capture_quotas: CaptureQuotaConfig | None = None) -> None:
+                 capture_quotas: CaptureQuotaConfig | None = None,
+                 executor_mode: str = "eager",
+                 optimization: OptimizationConfigV1 | None = None,
+                 release_outcome: str | None = None) -> None:
+        if not isinstance(executor_mode, str) or not executor_mode:
+            raise IllmError(ErrorCode.INVALID_ARGUMENT, "executor_mode must be a non-empty string")
+        if optimization is None:
+            if executor_mode != "eager":
+                raise IllmError(
+                    ErrorCode.UNSUPPORTED,
+                    f"executor_mode={executor_mode!r} is unsupported without optimization configuration",
+                    {"executor_mode": executor_mode},
+                )
+        else:
+            if not isinstance(optimization, OptimizationConfigV1):
+                raise IllmError(ErrorCode.INVALID_ARGUMENT, "optimization must be OptimizationConfigV1 or None")
+            eff_release_outcome = (
+                release_outcome
+                if release_outcome is not None
+                else resolve_v1_1_release_outcome(project_root)
+            )
+            if eff_release_outcome is not None and eff_release_outcome not in {"NoCandidate", "Adopt", "No-go"}:
+                raise IllmError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"unsupported release_outcome {eff_release_outcome!r}",
+                    {"release_outcome": eff_release_outcome},
+                )
+            sel_branch = optimization.selected_branch
+            if sel_branch is None:
+                if (
+                    optimization.candidate_enabled
+                    or optimization.candidate_id is not None
+                    or optimization.candidate_mode is not None
+                    or optimization.branch_config is not None
+                    or executor_mode != "eager"
+                ):
+                    raise IllmError(
+                        ErrorCode.UNSUPPORTED,
+                        "selected_branch=None forbids candidate settings or non-eager executor_mode",
+                    )
+            else:
+                if sel_branch not in VALID_M7_BRANCHES:
+                    raise IllmError(ErrorCode.UNSUPPORTED, f"unsupported selected_branch {sel_branch!r}")
+                if sel_branch not in IMPLEMENTED_M7_BRANCHES:
+                    if (
+                        optimization.candidate_enabled
+                        or optimization.candidate_mode is not None
+                        or executor_mode != "eager"
+                    ):
+                        raise IllmError(
+                            ErrorCode.UNSUPPORTED,
+                            f"only Profile Gate selected branch 'm7b' is implemented in v1.1.0; {sel_branch!r} is not implemented",
+                            {"selected_branch": sel_branch},
+                        )
+                elif optimization.candidate_enabled:
+                    if eff_release_outcome == "NoCandidate":
+                        raise IllmError(
+                            ErrorCode.UNSUPPORTED,
+                            "NoCandidate release forbids candidate_enabled=true",
+                            {"field": "optimization.candidate_enabled"},
+                        )
+                    if eff_release_outcome == "No-go" and not optimization.experimental_repro:
+                        raise IllmError(
+                            ErrorCode.UNSUPPORTED,
+                            "No-go release forbids candidate_enabled=true unless optimization.experimental_repro=true",
+                            {"field": "optimization.experimental_repro"},
+                        )
+                    if optimization.candidate_mode not in M7B_CANDIDATE_MODES:
+                        raise IllmError(
+                            ErrorCode.UNSUPPORTED,
+                            f"unsupported m7b candidate_mode {optimization.candidate_mode!r}",
+                        )
+                    if not optimization.candidate_id:
+                        raise IllmError(
+                            ErrorCode.INVALID_ARGUMENT,
+                            "optimization.candidate_id is required when candidate_enabled=true",
+                        )
+                    if executor_mode != optimization.candidate_mode:
+                        raise IllmError(
+                            ErrorCode.UNSUPPORTED,
+                            f"executor_mode ({executor_mode!r}) must match candidate_mode ({optimization.candidate_mode!r})",
+                        )
+                elif executor_mode != "eager":
+                    raise IllmError(
+                        ErrorCode.UNSUPPORTED,
+                        f"executor_mode={executor_mode!r} requires optimization.candidate_enabled=true",
+                    )
         if not isinstance(capture_profile, str) or capture_profile not in VALID_CAPTURE_PROFILES:
             raise IllmError(
                 ErrorCode.INVALID_ARGUMENT,
@@ -478,6 +585,16 @@ class Engine:
                         ErrorCode.INVALID_ARGUMENT,
                         "chunk_size_tokens must be positive and <= max_prefill_tokens_per_step",
                     )
+            candidate_enabled_m7b = (
+                optimization is not None
+                and optimization.selected_branch == "m7b"
+                and optimization.candidate_enabled
+            )
+            candidate_ws_bytes = (
+                int((optimization.branch_config or {}).get("candidate_workspace_bytes", 0))
+                if candidate_enabled_m7b and optimization is not None
+                else 0
+            )
             memory_plan: MemoryPlan | PolicyMemoryPlan
             if use_batching:
                 admission_cfg = AdmissionConfig(
@@ -529,7 +646,7 @@ class Engine:
                         assert budget_plan.max_kv_pages is not None
                         cap_pages = max_active_sequences * math.ceil(capacity / eff_page_size)
                         resolved_pages = min(budget_plan.max_kv_pages, cap_pages)
-                    memory_plan = build_memory_plan(
+                    ref_memory_plan = build_memory_plan(
                         self._loaded,
                         kv_mode,
                         capacity,
@@ -539,8 +656,23 @@ class Engine:
                         page_size_tokens=eff_page_size,
                         max_kv_pages=resolved_pages,
                     )
+                    if candidate_enabled_m7b:
+                        memory_plan = build_candidate_memory_plan(
+                            self._loaded,
+                            kv_mode,
+                            capacity,
+                            memory_budget_bytes,
+                            candidate_workspace_bytes=candidate_ws_bytes,
+                            max_active_sequences=max_active_sequences,
+                            max_step_tokens=eff_step_tokens,
+                            page_size_tokens=eff_page_size,
+                            max_kv_pages=resolved_pages,
+                            reference_plan=ref_memory_plan,
+                        )
+                    else:
+                        memory_plan = ref_memory_plan
                 else:
-                    memory_plan = build_memory_plan(
+                    ref_memory_plan = build_memory_plan(
                         self._loaded,
                         kv_mode,
                         capacity,
@@ -548,6 +680,19 @@ class Engine:
                         max_active_sequences=max_active_sequences,
                         max_step_tokens=eff_step_tokens,
                     )
+                    if candidate_enabled_m7b:
+                        memory_plan = build_candidate_memory_plan(
+                            self._loaded,
+                            kv_mode,
+                            capacity,
+                            memory_budget_bytes,
+                            candidate_workspace_bytes=candidate_ws_bytes,
+                            max_active_sequences=max_active_sequences,
+                            max_step_tokens=eff_step_tokens,
+                            reference_plan=ref_memory_plan,
+                        )
+                    else:
+                        memory_plan = ref_memory_plan
             else:
                 admission_cfg = None
                 step_budget = None
@@ -565,7 +710,7 @@ class Engine:
                         )
                         assert budget_plan.max_kv_pages is not None
                         resolved_pages = min(budget_plan.max_kv_pages, math.ceil(capacity / eff_page_size))
-                    memory_plan = build_memory_plan(
+                    ref_memory_plan = build_memory_plan(
                         self._loaded,
                         kv_mode,
                         capacity,
@@ -573,12 +718,42 @@ class Engine:
                         page_size_tokens=eff_page_size,
                         max_kv_pages=resolved_pages,
                     )
+                    if candidate_enabled_m7b:
+                        memory_plan = build_candidate_memory_plan(
+                            self._loaded,
+                            kv_mode,
+                            capacity,
+                            memory_budget_bytes,
+                            candidate_workspace_bytes=candidate_ws_bytes,
+                            page_size_tokens=eff_page_size,
+                            max_kv_pages=resolved_pages,
+                            reference_plan=ref_memory_plan,
+                        )
+                    else:
+                        memory_plan = ref_memory_plan
                 else:
-                    memory_plan = (
-                        build_policy_memory_plan(self._loaded, numerical_policy, kv_mode, capacity, memory_budget_bytes,
-                                                 project_root=(project_root or Path.cwd()).resolve())
-                        if numerical_policy is not None else build_memory_plan(self._loaded, kv_mode, capacity, memory_budget_bytes)
-                    )
+                    if numerical_policy is not None:
+                        memory_plan = build_policy_memory_plan(
+                            self._loaded,
+                            numerical_policy,
+                            kv_mode,
+                            capacity,
+                            memory_budget_bytes,
+                            project_root=(project_root or Path.cwd()).resolve(),
+                        )
+                    else:
+                        ref_memory_plan = build_memory_plan(self._loaded, kv_mode, capacity, memory_budget_bytes)
+                        if candidate_enabled_m7b:
+                            memory_plan = build_candidate_memory_plan(
+                                self._loaded,
+                                kv_mode,
+                                capacity,
+                                memory_budget_bytes,
+                                candidate_workspace_bytes=candidate_ws_bytes,
+                                reference_plan=ref_memory_plan,
+                            )
+                        else:
+                            memory_plan = ref_memory_plan
             self._memory_plan = memory_plan
             self.memory_plan.require_admission(1)
             self._execution_binding = (self._memory_plan.execution_binding
@@ -678,6 +853,11 @@ class Engine:
         self._default_input_template_digest = sha256_json(
             {"tokenizer": self._loaded.tokenizer.to_dict(), "normalization": "v07-default-v1"}
         )
+        self._executor_mode = executor_mode
+        self._optimization = optimization
+        self._graph_executor: GraphExecutor | None = None
+        self._optimization_adapter: OptimizationAdapter = ReferenceOnlyAdapter()
+        paged_layout_for_graph: PagedKVLayoutSpec | None = None
         if use_batching:
             if kv_mode == "paged":
                 assert self._page_size_tokens is not None and self._max_kv_pages is not None
@@ -687,6 +867,7 @@ class Engine:
                     page_size_tokens=self._page_size_tokens,
                     num_pages=self._max_kv_pages,
                 )
+                paged_layout_for_graph = paged_layout
                 self._paged_store = PagedKVStore(paged_layout, poison_free_slots=poison_free_slots)
                 if self._prefix_index_mode == "radix":
                     assert self._prefix_cache_max_pages is not None
@@ -760,13 +941,78 @@ class Engine:
                         attention_backend_contract=self._attention_backend,
                         adapter_identity="none",
                     )
+                if (
+                    optimization is not None
+                    and optimization.selected_branch == "m7b"
+                    and optimization.candidate_enabled
+                ):
+                    self._graph_executor = GraphExecutor(
+                        self._loaded,
+                        kv_mode=kv_mode,
+                        kv_layout_id=paged_layout.layout_id,
+                        page_size_tokens=self._page_size_tokens,
+                        batching_mode=self._batching_mode,
+                        max_active_sequences=max_active_sequences,
+                        uses_prefix_cache=(self._prefix_index_mode == "radix"),
+                        candidate_id=optimization.candidate_id or "m7b-compile-only-v1",
+                        candidate_mode=optimization.candidate_mode or "compile_only",
+                        branch_config=optimization.branch_config,
+                    )
+                    self._optimization_adapter = self._graph_executor.adapter
                 incremental = IncrementalDecoder(self._loaded.reference, paged_layout)
-                self._batched_executor = BatchedEagerExecutor(self._loaded, self._paged_store, incremental)
+                self._batched_executor = BatchedEagerExecutor(
+                    self._loaded,
+                    self._paged_store,
+                    incremental,
+                    graph_executor=self._graph_executor,
+                )
             else:
                 layout = KVLayoutSpec.for_model(self._loaded.spec, device=self._device, capacity=capacity)
                 self._slot_pool = ContiguousSlotPool(layout, max_active_sequences)
+                if (
+                    optimization is not None
+                    and optimization.selected_branch == "m7b"
+                    and optimization.candidate_enabled
+                ):
+                    self._graph_executor = GraphExecutor(
+                        self._loaded,
+                        kv_mode=kv_mode,
+                        kv_layout_id=layout.layout_id,
+                        page_size_tokens=self._page_size_tokens or 1,
+                        batching_mode=self._batching_mode,
+                        max_active_sequences=max_active_sequences,
+                        uses_prefix_cache=False,
+                        candidate_id=optimization.candidate_id or "m7b-compile-only-v1",
+                        candidate_mode=optimization.candidate_mode or "compile_only",
+                        branch_config=optimization.branch_config,
+                    )
+                    self._optimization_adapter = self._graph_executor.adapter
                 incremental = IncrementalDecoder(self._loaded.reference, layout)
-                self._batched_executor = BatchedEagerExecutor(self._loaded, self._slot_pool, incremental)
+                self._batched_executor = BatchedEagerExecutor(
+                    self._loaded,
+                    self._slot_pool,
+                    incremental,
+                    graph_executor=self._graph_executor,
+                )
+        elif (
+            optimization is not None
+            and optimization.selected_branch == "m7b"
+            and optimization.candidate_enabled
+        ):
+            self._graph_executor = GraphExecutor(
+                self._loaded,
+                kv_mode=kv_mode,
+                kv_layout_id=self._loaded.spec.kv_layout_id,
+                page_size_tokens=self._page_size_tokens or 1,
+                batching_mode=self._batching_mode,
+                max_active_sequences=max_active_sequences,
+                uses_prefix_cache=False,
+                candidate_id=optimization.candidate_id or "m7b-compile-only-v1",
+                candidate_mode=optimization.candidate_mode or "compile_only",
+                branch_config=optimization.branch_config,
+            )
+            self._optimization_adapter = self._graph_executor.adapter
+        del paged_layout_for_graph
 
         self._capture_profile = capture_profile
         self._r1_observer: EngineR1Observer | None = None
@@ -778,6 +1024,34 @@ class Engine:
                 checkpoint_interval_steps=checkpoint_interval_steps,
                 input_capture_mode=input_capture_mode,
                 capture_quotas=capture_quotas,
+            )
+
+        if self._optimization is not None:
+            opt_outcome = (
+                "NoCandidate"
+                if self._optimization.selected_branch is None
+                else (
+                    "No-go"
+                    if (self._optimization.experimental_repro or not self._optimization.candidate_enabled)
+                    else "Adopt"
+                )
+            )
+            self._emit_batched_event(
+                BK.OPTIMIZATION_SELECTED,
+                {
+                    "selection_manifest_digest": sha256_json(
+                        {
+                            "selected_branch": self._optimization.selected_branch,
+                            "candidate_id": self._optimization.candidate_id,
+                            "candidate_enabled": self._optimization.candidate_enabled,
+                            "candidate_mode": self._optimization.candidate_mode,
+                        }
+                    ),
+                    "selected_branch": self._optimization.selected_branch,
+                    "outcome": opt_outcome,
+                    "reference_config_digest": sha256_json(self._identity),
+                },
+                telemetry="request",
             )
 
         if use_batching:
@@ -840,6 +1114,66 @@ class Engine:
     @property
     def numerical_policy(self) -> NumericalExecutionPolicyV1 | None:
         return self._numerical_policy
+
+    @property
+    def optimization_status(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "executor_mode": self._executor_mode,
+                "optimization": self._optimization.to_dict() if self._optimization is not None else None,
+                "adapter_stats": dict(self._optimization_adapter.stats),
+                "graph_stats": self._graph_executor.stats if self._graph_executor is not None else None,
+            }
+
+    def _runtime_execution_metadata(
+        self, runtime: _RequestRuntime | _BatchedRequestRuntime
+    ) -> tuple[str | None, str | None]:
+        if self._optimization is None:
+            return None, None
+        if runtime.fallback_steps > 0:
+            return "fallback", runtime.last_fallback_reason
+        if runtime.candidate_steps > 0:
+            return "candidate", None
+        return "reference", runtime.last_fallback_reason
+
+    def _initial_metadata_execution(self) -> tuple[str | None, str | None]:
+        if self._optimization is None:
+            return None, None
+        if not self._optimization.candidate_enabled or self._optimization.selected_branch is None:
+            return "reference", None
+        stats = self._optimization_adapter.stats
+        if stats.get("circuit_open"):
+            reason = stats.get("circuit_open_reason")
+            return "reference", f"CIRCUIT_OPEN:{reason}" if reason else "CIRCUIT_OPEN"
+        return "candidate", None
+
+    def _emit_optimization_decision(self, *, step_id: int, decision: OptimizationDecision) -> None:
+        branch = decision.branch or (
+            self._optimization.selected_branch if self._optimization is not None else "m7b"
+        ) or "m7b"
+        self._emit_batched_event(
+            BK.CANDIDATE_DISPATCHED,
+            {
+                "step_id": step_id,
+                "branch": branch,
+                "candidate_id": decision.candidate_id or "reference",
+                "execution_path": decision.execution_path,
+                "capability_supported": decision.capability_supported,
+                "conversion_cost_ns": decision.conversion_cost_ns,
+            },
+            telemetry="request",
+        )
+        if decision.execution_path == "fallback" and decision.fallback_reason:
+            self._emit_batched_event(
+                BK.CANDIDATE_FALLBACK,
+                {
+                    "step_id": step_id,
+                    "branch": branch,
+                    "fallback_reason": decision.fallback_reason,
+                    "execution_path": "fallback",
+                },
+                telemetry="request",
+            )
 
     @property
     def last_events(self) -> tuple[StreamingEvent, ...]:
@@ -1781,6 +2115,21 @@ class Engine:
                 raise EmergencyAbandon
             if runtime.outcome is not None:
                 return None
+            if self._graph_executor is not None:
+                dec_single, _b, _p = self._graph_executor.evaluate_step(
+                    group_kind="single_request",
+                    batch_size=1,
+                    token_count=query_tokens,
+                )
+                self._emit_optimization_decision(step_id=position, decision=dec_single)
+                if dec_single.execution_path == "fallback":
+                    runtime.fallback_steps += 1
+                    runtime.last_fallback_reason = dec_single.fallback_reason
+                else:
+                    runtime.reference_steps += 1
+                    runtime.last_fallback_reason = dec_single.fallback_reason
+            elif self._optimization is not None:
+                runtime.reference_steps += 1
             self._phase(runtime, phase)
             self._emit(runtime, K.MODEL_FORWARD_STARTED, forward_payload)
             self._announce_write(runtime, position, len(context))
@@ -1915,6 +2264,23 @@ class Engine:
                 self._incomplete(runtime, runtime.capture_error)
         elif runtime.session is not None:
             self._incomplete(runtime, runtime.capture_error or "CAPTURE_INCOMPLETE")
+        exec_path, fb_reason = self._runtime_execution_metadata(runtime)
+        timings_single: dict[str, Any] = {
+            "clock_domain": "host.perf_counter_ns",
+            "accepted_ns": runtime.accepted_ns,
+            "token_ready_ns": list(runtime.token_ready_ns),
+            "terminal_ready_ns": terminal_ready_ns,
+            "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
+            "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
+            "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
+            "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
+            "telemetry": runtime.request.telemetry,
+            "evidence_kind": "measured",
+        }
+        if exec_path is not None:
+            timings_single["execution_path"] = exec_path
+        if fb_reason is not None:
+            timings_single["fallback_reason"] = fb_reason
         result = GenerationResult(
             runtime.request.request_id, runtime.input_ids, runtime.output, runtime.detokenizer.text,
             runtime.outcome, runtime.finish_reason, runtime.error_code, runtime.request.sampling.actual_seed,
@@ -1924,15 +2290,10 @@ class Engine:
                   for address in runtime.sampling.committed_draw_addresses),
             tuple(runtime.query_tokens), tuple(runtime.valid_counts),
             {"active_requests": 0, "reservations": 0, "quarantined_requests": 0, **status},
-            {"clock_domain": "host.perf_counter_ns", "accepted_ns": runtime.accepted_ns,
-             "token_ready_ns": list(runtime.token_ready_ns), "terminal_ready_ns": terminal_ready_ns,
-             "tokenization_wall_time_ns": runtime.tokenization_ended_ns - runtime.tokenization_started_ns,
-             "per_forward_wall_time_ns": list(runtime.forward_wall_ns),
-             "server_e2e_wall_time_ns": terminal_ready_ns - runtime.accepted_ns,
-             "critical_capture_event_drop_count": runtime.capture_critical_drop_count,
-             "telemetry": runtime.request.telemetry, "evidence_kind": "measured"},
+            timings_single,
             manifest_digest, runtime.capture_error, len(runtime.events), self.numerical_policy,
             self._execution_binding, self.memory_plan.digest if self.numerical_policy is not None else None,
+            exec_path, fb_reason,
         )
         runtime.result = result
         self._last_result = result
@@ -1956,9 +2317,11 @@ class Engine:
             return
         runtime = self._begin(request)
         try:
+            init_exec_path, init_fb_reason = self._initial_metadata_execution()
             yield MetadataChunk(request.request_id, self.model_spec_id, request.sampling.digest,
                                 self.memory_plan.digest, len(runtime.input_ids), self.kv_mode, runtime.accepted_ns,
-                                self.numerical_policy, self._execution_binding)
+                                self.numerical_policy, self._execution_binding,
+                                execution_path=init_exec_path, fallback_reason=init_fb_reason)
             while runtime.outcome is None:
                 try:
                     chunk = self._step(runtime)
@@ -2027,6 +2390,8 @@ class Engine:
                             {"reason": "SINGLE_ACTIVE_LIMIT"})
         try:
             self._closed = True
+            if self._graph_executor is not None:
+                self._graph_executor.close()
             if self._r1_observer is not None:
                 self._r1_observer.finalize()
             return self._bus.close(timeout) and not self._quarantine
@@ -2391,6 +2756,7 @@ class Engine:
     def _stream_batched(self, request: GenerationRequest) -> Generator[StreamChunk, None, None]:
         runtime = self._begin_batched(request)
         try:
+            init_exec_path, init_fb_reason = self._initial_metadata_execution()
             yield MetadataChunk(
                 request.request_id,
                 self.model_spec_id,
@@ -2407,6 +2773,8 @@ class Engine:
                     if self._prefix_index_mode == "radix" and runtime.prefix_key is not None
                     else None
                 ),
+                execution_path=init_exec_path,
+                fallback_reason=init_fb_reason,
             )
             while True:
                 chunk_or_terminal: StreamChunk | None = None
@@ -2500,6 +2868,9 @@ class Engine:
         if self._r1_observer is not None and self._paged_store is not None:
             aborted_info: list[tuple[str, tuple[PageHandleV1, ...]]] = []
             for row_idx, rid in enumerate(group.request_ids):
+                if rid in group.aborted_suffix_handles:
+                    aborted_info.append((rid, cast(tuple[PageHandleV1, ...], group.aborted_suffix_handles[rid])))
+                    continue
                 lease = group.leases[row_idx]
                 added = int(getattr(lease, "newly_allocated_pages", 0))
                 if added > 0 and getattr(lease, "state", None) == "staged" and rid in self._paged_store._tables:
@@ -2666,6 +3037,11 @@ class Engine:
                     "prefix_lookup_cpu_ns": runtime.prefix_lookup_cpu_ns,
                 }
             )
+        exec_path, fb_reason = self._runtime_execution_metadata(runtime)
+        if exec_path is not None:
+            timings_dict["execution_path"] = exec_path
+        if fb_reason is not None:
+            timings_dict["fallback_reason"] = fb_reason
         result = GenerationResult(
             runtime.request.request_id,
             runtime.input_ids,
@@ -2694,6 +3070,8 @@ class Engine:
             self.numerical_policy,
             self._execution_binding,
             None,
+            exec_path,
+            fb_reason,
         )
         req_summary_out: dict[str, Any] = {
             "request_id": runtime.request.request_id,
@@ -4025,6 +4403,14 @@ class Engine:
                                     for rid in plan.decode_group.request_ids
                                     if rid in self._paged_store._tables
                                 }
+                            decode_decision: OptimizationDecision | None = None
+                            if self._graph_executor is not None:
+                                decode_decision, _db, _dp = self._graph_executor.evaluate_step(
+                                    group_kind="decode",
+                                    batch_size=len(plan.decode_group.request_ids),
+                                    token_count=plan.decode_group.total_compute_tokens,
+                                )
+                                self._emit_optimization_decision(step_id=plan.step_id, decision=decode_decision)
                             decode_contexts = [
                                 (*self._active_batch[rid].input_ids, *self._active_batch[rid].output)
                                 for rid in plan.decode_group.request_ids
@@ -4036,6 +4422,7 @@ class Engine:
                                 contexts=decode_contexts,
                                 snapshot_version=plan.snapshot_version,
                             )
+                            decode_prepared.execution_decision = decode_decision
                             self._emit_batched_event(
                                 BK.SCHEDULER_BATCH_FORMED,
                                 {
@@ -4192,6 +4579,14 @@ class Engine:
                                     for rid in plan.prefill_group.request_ids
                                     if rid in self._paged_store._tables
                                 }
+                            prefill_decision: OptimizationDecision | None = None
+                            if self._graph_executor is not None:
+                                prefill_decision, _pb, _pp = self._graph_executor.evaluate_step(
+                                    group_kind="full_prefill",
+                                    batch_size=len(plan.prefill_group.request_ids),
+                                    token_count=plan.prefill_group.total_compute_tokens,
+                                )
+                                self._emit_optimization_decision(step_id=plan.step_id, decision=prefill_decision)
                             prefill_prepared = self._batched_executor.prepare_group(
                                 group_id=plan.prefill_group.group_id,
                                 kind="full_prefill",
@@ -4199,6 +4594,7 @@ class Engine:
                                 contexts=prefill_contexts,
                                 snapshot_version=plan.snapshot_version,
                             )
+                            prefill_prepared.execution_decision = prefill_decision
                             self._emit_batched_event(
                                 BK.SCHEDULER_BATCH_FORMED,
                                 {
@@ -4509,11 +4905,19 @@ class Engine:
                                 ]
                                 for row in exec_chunk_specs
                             ]
+                            mixed_decision, padding_tokens = self._batched_executor.plan_mixed_dispatch(
+                                batch_size=len(exec_chunk_specs),
+                                total_valid_tokens=plan.mixed_group.total_compute_tokens,
+                            )
+                            if mixed_decision is not None:
+                                self._emit_optimization_decision(step_id=plan.step_id, decision=mixed_decision)
                             mixed_prepared = self._batched_executor.prepare_mixed_group(
                                 group_id=plan.mixed_group.group_id,
                                 chunk_specs=exec_chunk_specs,
                                 token_slices=token_slices,
                                 snapshot_version=plan.snapshot_version,
+                                padding_tokens=padding_tokens,
+                                execution_decision=mixed_decision,
                             )
                             if self._r1_observer is not None and mixed_prepared is not None:
                                 self._r1_observer.on_pages_allocated_for_group(mixed_prepared, mixed_prev_counts)
@@ -5145,6 +5549,22 @@ class Engine:
 
         started = perf_counter_ns()
         try:
+            with self._state_lock:
+                for rid in group.request_ids:
+                    rt_step = self._active_batch.get(rid)
+                    if rt_step is None:
+                        continue
+                    if group.execution_decision is not None:
+                        if group.execution_decision.execution_path == "candidate":
+                            rt_step.candidate_steps += 1
+                        elif group.execution_decision.execution_path == "fallback":
+                            rt_step.fallback_steps += 1
+                            rt_step.last_fallback_reason = group.execution_decision.fallback_reason
+                        else:
+                            rt_step.reference_steps += 1
+                            rt_step.last_fallback_reason = group.execution_decision.fallback_reason
+                    elif self._optimization is not None:
+                        rt_step.reference_steps += 1
             self._batched_executor.launch_group(group)
             host_logits = self._batched_executor.resolve_group(group)
             elapsed = perf_counter_ns() - started
@@ -5161,6 +5581,21 @@ class Engine:
         except Exception as exc:
             err = _error(exc)
             with self._state_lock:
+                if (
+                    group.execution_decision is not None
+                    and group.execution_decision.execution_path == "candidate"
+                ):
+                    self._emit_batched_event(
+                        BK.CANDIDATE_ERROR,
+                        {
+                            "step_id": self._step_id,
+                            "branch": group.execution_decision.branch or "m7b",
+                            "error_code": err.code.value,
+                            "reason": err.message[:256] if err.message else err.code.value,
+                            "circuit_open": bool(self._optimization_adapter.stats.get("circuit_open", False)),
+                        },
+                        telemetry="request",
+                    )
                 if err.code is ErrorCode.ENGINE_UNHEALTHY:
                     for rid in group.request_ids:
                         rt_unhealthy = self._active_batch.get(rid)
@@ -5174,7 +5609,7 @@ class Engine:
                 leases_snapshot = group.leases
                 self._finish_group_r1(group)
                 for row_idx, rid in enumerate(group.request_ids):
-                    rt_failed = self._active_batch.pop(rid, None)
+                    rt_failed = self._active_batch.get(rid)
                     if rt_failed is None:
                         continue
                     rt_failed.in_flight = False
@@ -5215,6 +5650,7 @@ class Engine:
                             self._r1_observer.on_terminal_decided(rt_failed)
                     if self._r1_observer is not None:
                         self._r1_observer.begin_terminal_release(rt_failed, "active")
+                    self._active_batch.pop(rid, None)
                     self._release_batched_slot(rt_failed)
                     self._finalize_batched_runtime(rt_failed)
             return

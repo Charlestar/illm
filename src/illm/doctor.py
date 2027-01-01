@@ -16,13 +16,16 @@ from illm.config import (
     EngineConfigV1,
     assert_plain_c_path,
     load_engine_config,
+    resolve_v1_1_release_outcome,
 )
 from illm.domain.errors import ErrorCode, IllmError
 from illm.engine.facade import as_illm_error
-from illm.memory.plan import MemoryPlan, build_memory_plan
+from illm.memory.plan import MemoryPlan, build_candidate_memory_plan, build_memory_plan
 from illm.model.loader import LoadedModel, build_weight_manifest, load_model, resolve_model
 
-__all__ = ["run_doctor"]
+SUPPORTED_ILLM_VERSION = "1.1.0"
+
+__all__ = ["SUPPORTED_ILLM_VERSION", "run_doctor"]
 
 
 def _check_runtime_dependencies(*, require_real_runtime: bool) -> dict[str, str | None]:
@@ -61,6 +64,7 @@ def _build_doctor_memory_plan(
     max_step_tokens: int | None,
     page_size_tokens: int | None,
     max_kv_pages: int | None,
+    candidate_workspace_bytes: int = 0,
 ) -> MemoryPlan:
     if kv_mode == "paged" and max_kv_pages is None:
         eff_page_size = 16 if page_size_tokens is None else page_size_tokens
@@ -77,6 +81,18 @@ def _build_doctor_memory_plan(
         assert budget_plan.max_kv_pages is not None
         cap_pages = max_active_sequences * math.ceil(capacity / eff_page_size)
         resolved_pages = min(budget_plan.max_kv_pages, cap_pages)
+        if candidate_workspace_bytes > 0:
+            return build_candidate_memory_plan(
+                loaded,
+                kv_mode,
+                capacity,
+                memory_budget_bytes,
+                candidate_workspace_bytes=candidate_workspace_bytes,
+                max_active_sequences=max_active_sequences,
+                max_step_tokens=max_step_tokens,
+                page_size_tokens=eff_page_size,
+                max_kv_pages=resolved_pages,
+            )
         return build_memory_plan(
             loaded,
             kv_mode,
@@ -86,6 +102,18 @@ def _build_doctor_memory_plan(
             max_step_tokens=max_step_tokens,
             page_size_tokens=eff_page_size,
             max_kv_pages=resolved_pages,
+        )
+    if candidate_workspace_bytes > 0:
+        return build_candidate_memory_plan(
+            loaded,
+            kv_mode,
+            capacity,
+            memory_budget_bytes,
+            candidate_workspace_bytes=candidate_workspace_bytes,
+            max_active_sequences=max_active_sequences,
+            max_step_tokens=max_step_tokens,
+            page_size_tokens=page_size_tokens,
+            max_kv_pages=max_kv_pages,
         )
     return build_memory_plan(
         loaded,
@@ -105,6 +133,7 @@ def run_doctor(
     config_path: Path | None = None,
     model: str | None = None,
     project_root: Path | None = None,
+    release_outcome: str | None = None,
 ) -> dict[str, Any]:
     """Run fail-closed environment, topology, model, GPU, and MemoryPlan checks."""
     if require is not None and require != "single-gpu":
@@ -122,11 +151,11 @@ def run_doctor(
             f"Python >= 3.11 is required, found {platform.python_version()}",
             {"python_version": platform.python_version()},
         )
-    if illm.__version__ != "1.0.0":
+    if illm.__version__ != SUPPORTED_ILLM_VERSION:
         raise IllmError(
             ErrorCode.TOOLCHAIN_MISMATCH,
-            f"illm.__version__ must be '1.0.0', found {illm.__version__!r}",
-            {"expected": "1.0.0", "actual": illm.__version__},
+            f"illm.__version__ must be {SUPPORTED_ILLM_VERSION!r}, found {illm.__version__!r}",
+            {"expected": SUPPORTED_ILLM_VERSION, "actual": illm.__version__},
         )
     checks.append({
         "name": "python_and_package_version",
@@ -148,7 +177,8 @@ def run_doctor(
 
     cfg: EngineConfigV1 | None = None
     if config_path is not None:
-        cfg = load_engine_config(config_path)
+        eff_outcome = release_outcome if release_outcome is not None else resolve_v1_1_release_outcome(project_root)
+        cfg = load_engine_config(config_path, release_outcome=eff_outcome)
         checks.append({
             "name": "config_topology",
             "status": "pass",
@@ -159,6 +189,7 @@ def run_doctor(
             "dp_degree": cfg.dp_degree,
             "num_gpus": cfg.num_gpus,
             "num_workers": cfg.num_workers,
+            "optimization": cfg.optimization.to_dict() if cfg.optimization is not None else None,
         })
 
     if cfg is not None:
@@ -310,6 +341,16 @@ def run_doctor(
                 if cfg is not None
                 else max(source.minimum_gpu_memory_bytes, DEFAULT_MEMORY_BUDGET_BYTES)
             )
+            candidate_workspace_bytes = 0
+            if (
+                cfg is not None
+                and cfg.optimization is not None
+                and cfg.optimization.candidate_enabled
+                and cfg.optimization.branch_config is not None
+            ):
+                raw_ws = cfg.optimization.branch_config.get("candidate_workspace_bytes", 0)
+                if type(raw_ws) is int and raw_ws > 0:
+                    candidate_workspace_bytes = raw_ws
             memory_plan = _build_doctor_memory_plan(
                 loaded,
                 kv_mode=kv_mode,
@@ -319,6 +360,7 @@ def run_doctor(
                 max_step_tokens=cfg.max_step_tokens if cfg is not None else None,
                 page_size_tokens=cfg.page_size_tokens if cfg is not None else (16 if kv_mode == "paged" else None),
                 max_kv_pages=cfg.max_kv_pages if cfg is not None else None,
+                candidate_workspace_bytes=candidate_workspace_bytes,
             )
         except Exception as exc:
             raise as_illm_error(exc) from exc

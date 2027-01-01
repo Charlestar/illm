@@ -40,6 +40,7 @@ class MemoryPlan:
     max_active_sequences: int = 1
     page_size_tokens: int | None = None
     max_kv_pages: int | None = None
+    candidate_workspace_bytes: int = 0
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version != 1:
@@ -85,11 +86,18 @@ class MemoryPlan:
                 raise ModelError("INVALID_MODEL_CONFIG", f"MemoryPlan {field} is invalid", field=field)
         if type(self.kv_bytes) is not int or self.kv_bytes < 0:
             raise ModelError("INVALID_MODEL_CONFIG", "MemoryPlan kv_bytes is invalid", field="kv_bytes")
+        if type(self.candidate_workspace_bytes) is not int or self.candidate_workspace_bytes < 0:
+            raise ModelError(
+                "INVALID_MODEL_CONFIG",
+                "MemoryPlan candidate_workspace_bytes is invalid",
+                field="candidate_workspace_bytes",
+            )
         components = (
             self.weights_bytes
             + self.kv_bytes
             + self.activation_bytes
             + self.workspace_bytes
+            + self.candidate_workspace_bytes
             + self.io_bytes
             + self.telemetry_bytes
             + self.headroom_bytes
@@ -125,6 +133,8 @@ class MemoryPlan:
             value.pop("page_size_tokens")
         if self.max_kv_pages is None:
             value.pop("max_kv_pages")
+        if self.candidate_workspace_bytes == 0:
+            value.pop("candidate_workspace_bytes")
         return value
 
     @property
@@ -144,6 +154,7 @@ def build_memory_plan(
     max_step_tokens: int | None = None,
     page_size_tokens: int | None = None,
     max_kv_pages: int | None = None,
+    candidate_workspace_bytes: int = 0,
 ) -> MemoryPlan:
     """Build a plan without consulting allocator or live free-memory state."""
 
@@ -157,6 +168,12 @@ def build_memory_plan(
         raise ModelError("INVALID_ARGUMENT", "max_active_sequences must be a positive integer", field="max_active_sequences")
     if max_step_tokens is not None and (type(max_step_tokens) is not int or max_step_tokens < 1):
         raise ModelError("INVALID_ARGUMENT", "max_step_tokens must be a positive integer or None", field="max_step_tokens")
+    if type(candidate_workspace_bytes) is not int or candidate_workspace_bytes < 0:
+        raise ModelError(
+            "INVALID_ARGUMENT",
+            "candidate_workspace_bytes must be a nonnegative integer",
+            field="candidate_workspace_bytes",
+        )
     if kv_mode == "paged":
         eff_page_size: int | None = 16 if page_size_tokens is None else page_size_tokens
         if type(eff_page_size) is not int or eff_page_size < 1:
@@ -258,7 +275,14 @@ def build_memory_plan(
         )
         telemetry_bytes = max(telemetry_bytes, max_active_sequences * capacity * 64 * 1024) if telemetry_bytes else 0
 
-    non_kv_subtotal = weights_bytes + activation_bytes + workspace_bytes + io_bytes + telemetry_bytes
+    non_kv_subtotal = (
+        weights_bytes
+        + activation_bytes
+        + workspace_bytes
+        + candidate_workspace_bytes
+        + io_bytes
+        + telemetry_bytes
+    )
     resolved_max_kv_pages: int | None = None
     if kv_mode == "contiguous":
         kv_layout = KVLayoutSpec.for_model(spec, device=device, capacity=capacity)
@@ -330,4 +354,59 @@ def build_memory_plan(
         max_active_sequences=max_active_sequences,
         page_size_tokens=eff_page_size,
         max_kv_pages=resolved_max_kv_pages,
+        candidate_workspace_bytes=candidate_workspace_bytes,
     )
+
+
+def build_candidate_memory_plan(
+    loaded: LoadedModel,
+    kv_mode: str,
+    capacity: int,
+    memory_budget_bytes: int,
+    *,
+    candidate_workspace_bytes: int,
+    device: str | None = None,
+    telemetry_bytes: int = 1024 * 1024,
+    max_active_sequences: int = 1,
+    max_step_tokens: int | None = None,
+    page_size_tokens: int | None = None,
+    max_kv_pages: int | None = None,
+    reference_plan: MemoryPlan | None = None,
+) -> MemoryPlan:
+    """Build a candidate MemoryPlan preserving exact reference KV pages and capacity."""
+
+    ref_plan = reference_plan
+    if ref_plan is None:
+        ref_plan = build_memory_plan(
+            loaded,
+            kv_mode,
+            capacity,
+            memory_budget_bytes,
+            device=device,
+            telemetry_bytes=telemetry_bytes,
+            max_active_sequences=max_active_sequences,
+            max_step_tokens=max_step_tokens,
+            page_size_tokens=page_size_tokens,
+            max_kv_pages=max_kv_pages,
+            candidate_workspace_bytes=0,
+        )
+    cand_plan = build_memory_plan(
+        loaded,
+        kv_mode,
+        capacity,
+        memory_budget_bytes,
+        device=device,
+        telemetry_bytes=telemetry_bytes,
+        max_active_sequences=max_active_sequences,
+        max_step_tokens=max_step_tokens,
+        page_size_tokens=ref_plan.page_size_tokens if kv_mode == "paged" else page_size_tokens,
+        max_kv_pages=ref_plan.max_kv_pages if kv_mode == "paged" else max_kv_pages,
+        candidate_workspace_bytes=candidate_workspace_bytes,
+    )
+    if cand_plan.max_kv_pages != ref_plan.max_kv_pages or cand_plan.capacity_tokens != ref_plan.capacity_tokens:
+        raise ModelError(
+            "RESOURCE_EXHAUSTED",
+            "candidate MemoryPlan must preserve reference max_kv_pages and capacity_tokens",
+            field="max_kv_pages",
+        )
+    return cand_plan

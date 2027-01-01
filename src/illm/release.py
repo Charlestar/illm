@@ -326,6 +326,10 @@ def verify_release_bundle(
     if path.is_symlink() or path.parent.is_symlink():
         raise IllmError(ErrorCode.INVALID_ARGUMENT, "release root cannot be a symlink")
     header = _artifact_json(path)
+    if type(header.get("schema_version")) is int and header["schema_version"] == 4:
+        from illm.v1_1_release import verify_v1_1_release_bundle
+
+        return verify_v1_1_release_bundle(path, expected_source_identity=expected_source_identity)
     if type(header.get("schema_version")) is int and header["schema_version"] == 3:
         from illm.v1_release import verify_v1_release_bundle
 

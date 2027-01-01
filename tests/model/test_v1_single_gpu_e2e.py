@@ -309,7 +309,7 @@ def test_v1_doctor_single_gpu_real_model_and_rejections(
     assert rep_cfg["schema_version"] == 1
     assert rep_cfg["status"] == "pass"
     assert rep_cfg["require"] == "single-gpu"
-    assert rep_cfg["illm_version"] == "1.0.0"
+    assert rep_cfg["illm_version"] == "1.1.0"
     assert rep_cfg["cuda_available"] is True
     assert str(rep_cfg["device"]).startswith("cuda")
     assert isinstance(rep_cfg["weights_digest"], str) and len(rep_cfg["weights_digest"]) == 64

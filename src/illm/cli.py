@@ -597,14 +597,14 @@ def _release_verify(args: argparse.Namespace) -> int:
 
         header = _artifact_json(args.manifest)
         schema_ver = header.get("schema_version")
-        if type(schema_ver) is not int or schema_ver not in {1, 2, 3}:
+        if type(schema_ver) is not int or schema_ver not in {1, 2, 3, 4}:
             raise IllmError(
                 ErrorCode.UNSUPPORTED_SCHEMA,
-                "current-source CLI verification requires release schema1, schema2, or schema3",
+                "current-source CLI verification requires release schema1, schema2, schema3, or schema4",
             )
         expected_source = (
             stateful_source_identity(Path.cwd())
-            if schema_ver == 3
+            if schema_ver in {3, 4}
             else reference_source_identity(Path.cwd())
         )
         result = verify_release_bundle(
